@@ -97,6 +97,8 @@ html[data-app-theme="light"] {
      Named here so components reference a --c-* token, never a raw --p-*. */
   --c-brand-mark: var(--p-brand-red-650);
   --c-brand-mark-soft: var(--p-brand-red-400); /* Stirling logo mark fill */
+  --c-logo: var(--p-soluciona-900);
+  --c-logo-soft: var(--p-soluciona-700);
   --c-accent-stripe: var(--p-periwinkle-500); /* Stripe "connect" CTA */
 
   /* Feature-accent hues (fixed) used as stops in multi-hue gradients. */
@@ -173,6 +175,8 @@ html[data-app-theme="midnight"] {
   --c-overlay: rgba(0, 0, 0, 0.6);
 
   --c-text: var(--p-snow);
+  --c-logo: var(--p-white);
+  --c-logo-soft: var(--p-snow);
   --c-text-muted: var(--p-zinc-200);
   --c-text-subtle: var(--p-zinc-250);
   --c-text-on-primary: var(--p-white);
@@ -360,6 +364,8 @@ html[data-app-theme="custom"][data-mantine-color-scheme="dark"] {
   --color-primary-900: color-mix(in srgb, var(--c-primary) 40%, var(--p-white));
   /* Neutral text / borders / overlay (not accent-tinted). */
   --c-text: var(--p-snow);
+  --c-logo: var(--p-white);
+  --c-logo-soft: var(--p-snow);
   --c-text-muted: var(--p-zinc-200);
   --c-text-subtle: var(--p-zinc-250);
   --c-mark-mono: var(--p-white);

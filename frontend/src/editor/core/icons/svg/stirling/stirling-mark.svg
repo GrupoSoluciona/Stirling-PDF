@@ -1,7 +1,11 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
-  <!-- Scale only, anchored at the origin: BrandMark.css morphs these paths with matrices written in the mark's own 71x79 units. -->
-  <g transform="scale(0.303797)">
-    <path class="sui-brandmark__a" d="M0 39 L46.5 0 L46.5 35.5 L0 74.5 Z" />
-    <path class="sui-brandmark__b" d="M24 43 L70.5 4 L70.5 39.5 L24 78.5 Z" />
+  <!-- Soluciona mark: no sui-brandmark classes, so the Stirling hover morph does not distort it. -->
+  <g transform="scale(0.021448)">
+    <path fill="var(--c-logo-soft)" d="M882.457 708.25C950.27 627.976 949.88 583.036 882.457 502.786L882.978 302.002C1131.2 428.663 1169.3 538.291 1060.15 806.761L532.718 1110.74V913.715L882.457 708.25Z" />
+    <path fill="var(--c-logo)" d="M1.12546 809.302V606.883L532.718 913.324V1112.93L1.12546 809.302Z" />
+    <path fill="var(--c-logo-soft)" d="M882.869 302.112L530.449 501.913V710.157L882.869 501.913V302.112Z" />
+    <path fill="var(--c-logo)" d="M1.12544 402.227V204.474L530.449 502.475V710.157L1.12544 402.227Z" />
+    <path fill="var(--c-logo)" d="M524.422 304.388L524.259 100.239L352.877 1.13818L353.04 205.287L524.422 304.388Z" />
+    <path fill="var(--c-logo-soft)" d="M1.16199 204.4L182.491 306.613L353.039 204.647L352.877 1.06441L1.16199 204.4Z" />
   </g>
 </svg>

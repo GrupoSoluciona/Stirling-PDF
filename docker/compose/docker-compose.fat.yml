@@ -25,10 +25,10 @@ services:
       DISABLE_ADDITIONAL_FEATURES: "false"
       SECURITY_ENABLELOGIN: "false"
       FAT_DOCKER: "true"
-      SYSTEM_DEFAULTLOCALE: en-US
-      UI_APPNAME: Stirling-PDF
-      UI_HOMEDESCRIPTION: Full-featured Stirling-PDF with all capabilities
-      UI_APPNAMENAVBAR: Stirling-PDF Fat
+      SYSTEM_DEFAULTLOCALE: es-ES
+      UI_APPNAME: ILoveSoluciona
+      UI_HOMEDESCRIPTION: ILoveSoluciona
+      UI_APPNAMENAVBAR: ILoveSoluciona
       SYSTEM_MAXFILESIZE: "200"
       METRICS_ENABLED: "true"
       SYSTEM_GOOGLEVISIBILITY: "true"

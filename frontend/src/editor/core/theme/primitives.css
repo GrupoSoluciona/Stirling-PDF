@@ -71,6 +71,8 @@
   --p-red-700: #b91c1c;
 
   /* Brand-red + ai-accent scales, consumed by core/ui/accents.css. */
+  --p-soluciona-700: #274871;
+  --p-soluciona-900: #14264d;
   --p-brand-red-200: #d9a8a8;
   --p-brand-red-300: #d98a8a;
   --p-brand-red-400: #ad7373;
