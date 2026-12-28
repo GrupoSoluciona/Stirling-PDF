@@ -4,7 +4,7 @@ import static stirling.software.proprietary.security.configuration.ee.KeygenLice
 
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
-import org.springframework.context.annotation.Primary;
+import org.springframework.context.annotation.DependsOn;
 import org.springframework.context.annotation.Profile;
 import org.springframework.core.Ordered;
 import org.springframework.core.annotation.Order;
@@ -28,31 +28,34 @@ public class EEAppConfig {
         migrateEnterpriseSettingsToPremium(this.applicationProperties);
     }
 
-    @Profile("security")
+    /** Team entitlement is stored in the configured database. */
+    @Profile("security & !saas")
     @Bean(name = "runningProOrHigher")
-    @Primary
+    @DependsOn("entityManagerFactory")
     public boolean runningProOrHigher() {
-        License license = licenseKeyChecker.getPremiumLicenseEnabledResult();
+        License license = licenseKeyChecker.premiumTier();
         return license == License.SERVER || license == License.ENTERPRISE;
     }
 
-    @Profile("security")
+    @Profile("security & !saas")
     @Bean(name = "license")
-    @Primary
+    @DependsOn("entityManagerFactory")
     public String licenseType() {
-        return licenseKeyChecker.getPremiumLicenseEnabledResult().name();
+        return licenseKeyChecker.premiumTier().name();
     }
 
-    @Profile("security")
+    /** Never promoted: Enterprise is contracted, so this stays what the licence key itself says. */
+    @Profile("security & !saas")
     @Bean(name = "runningEE")
-    @Primary
+    @DependsOn("entityManagerFactory")
     public boolean runningEnterprise() {
-        return licenseKeyChecker.getPremiumLicenseEnabledResult() == License.ENTERPRISE;
+        return licenseKeyChecker.premiumTier() == License.ENTERPRISE;
     }
 
+    @Profile("security & !saas")
     @Bean(name = "SSOAutoLogin")
     public boolean ssoAutoLogin() {
-        return applicationProperties.getPremium().getProFeatures().isSsoAutoLogin();
+        return applicationProperties.getSecurity().isSsoAutoLogin();
     }
 
     // TODO: Remove post migration
@@ -78,11 +81,6 @@ public class EEAppConfig {
         // Copy enabled state if enterprise is enabled but premium is not
         if (!premium.isEnabled() && enterpriseEdition.isEnabled()) {
             premium.setEnabled(true);
-        }
-
-        // Copy SSO auto login setting
-        if (!premium.getProFeatures().isSsoAutoLogin() && enterpriseEdition.isSsoAutoLogin()) {
-            premium.getProFeatures().setSsoAutoLogin(true);
         }
 
         // Copy CustomMetadata settings

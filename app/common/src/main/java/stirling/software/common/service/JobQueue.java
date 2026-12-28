@@ -44,8 +44,10 @@ public class JobQueue implements SmartLifecycle {
 
     private volatile BlockingQueue<QueuedJob> jobQueue;
     private final Map<String, QueuedJob> jobMap = new ConcurrentHashMap<>();
-    private final ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor();
-    private final ExecutorService jobExecutor = ExecutorFactory.newVirtualOrCachedThreadExecutor();
+    private final ScheduledExecutorService scheduler =
+            Executors.newSingleThreadScheduledExecutor(
+                    Thread.ofVirtual().name("job-queue-scheduler-", 0).factory());
+    private final ExecutorService jobExecutor = ExecutorFactory.newVirtualThreadExecutor();
     private final Object queueLock = new Object(); // Lock for synchronizing queue operations
 
     private boolean shuttingDown = false;
@@ -138,7 +140,7 @@ public class JobQueue implements SmartLifecycle {
 
     @Override
     public void start() {
-        log.info("Starting JobQueue lifecycle");
+        log.debug("Starting JobQueue lifecycle");
         if (!running) {
             initializeSchedulers();
             running = true;
@@ -204,7 +206,8 @@ public class JobQueue implements SmartLifecycle {
                     log.warn("Queue full, rejecting job {}", jobId);
                     rejectedJobs++;
                     future.completeExceptionally(
-                            new RuntimeException("Job queue full, please try again later"));
+                            new RejectedExecutionException(
+                                    "Job queue full, please try again later"));
                     jobMap.remove(jobId);
                     return future;
                 }
@@ -218,7 +221,8 @@ public class JobQueue implements SmartLifecycle {
                 return future;
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
-                future.completeExceptionally(new RuntimeException("Job queue interrupted"));
+                future.completeExceptionally(
+                        new RejectedExecutionException("Job queue interrupted", e));
                 jobMap.remove(jobId);
                 return future;
             }
@@ -399,7 +403,7 @@ public class JobQueue implements SmartLifecycle {
      * @throws Exception If there is an execution error
      */
     private <T> T executeWithTimeout(Supplier<T> supplier, long timeoutMs) throws Exception {
-        CompletableFuture<T> future = CompletableFuture.supplyAsync(supplier);
+        CompletableFuture<T> future = CompletableFuture.supplyAsync(supplier, jobExecutor);
 
         try {
             if (timeoutMs <= 0) {

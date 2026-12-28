@@ -1,6 +1,11 @@
 #!/bin/bash
 set -e
 
+# Stop Git Bash / MSYS from mangling Unix-style paths (e.g. /storage) passed
+# to docker-compose.exe. No-op on native Linux/macOS.
+export MSYS_NO_PATHCONV=1
+export MSYS2_ARG_CONV_EXCL="*"
+
 RED='\033[0;31m'
 GREEN='\033[0;32m'
 YELLOW='\033[1;33m'
@@ -13,24 +18,77 @@ echo -e "${BLUE}╚════════════════════�
 echo ""
 
 AUTO_LOGIN=false
+WITH_STORAGE=false
+DEFAULT_LANGUAGE="en-US"
 COMPOSE_UP_ARGS=(-d --build)
-for arg in "$@"; do
-    case "$arg" in
+while [[ $# -gt 0 ]]; do
+    case "$1" in
         --auto)
             AUTO_LOGIN=true
+            shift
+            ;;
+        --with-storage)
+            WITH_STORAGE=true
+            shift
             ;;
         --nobuild)
             COMPOSE_UP_ARGS=(-d)
+            shift
+            ;;
+        --language)
+            if [[ -z "${2:-}" ]]; then
+                echo -e "${RED}Missing value for --language${NC}"
+                exit 1
+            fi
+            DEFAULT_LANGUAGE="$2"
+            shift 2
+            ;;
+        --language=*)
+            DEFAULT_LANGUAGE="${1#*=}"
+            shift
+            ;;
+        -l)
+            if [[ -z "${2:-}" ]]; then
+                echo -e "${RED}Missing value for -l${NC}"
+                exit 1
+            fi
+            DEFAULT_LANGUAGE="$2"
+            shift 2
+            ;;
+        --license-key)
+            if [[ -z "${2:-}" ]]; then
+                echo -e "${RED}Missing value for --license-key${NC}"
+                exit 1
+            fi
+            export PREMIUM_KEY="$2"
+            shift 2
+            ;;
+        --license-key=*)
+            export PREMIUM_KEY="${1#*=}"
+            shift
+            ;;
+        -k)
+            if [[ -z "${2:-}" ]]; then
+                echo -e "${RED}Missing value for -k${NC}"
+                exit 1
+            fi
+            export PREMIUM_KEY="$2"
+            shift 2
             ;;
         -h|--help)
-            echo "Usage: $0 [--auto] [--nobuild]"
+            echo "Usage: $0 [--auto] [--with-storage] [--nobuild] [--language <locale>] [--license-key <KEY>]"
             echo ""
-            echo "  --auto     Enable SSO auto-login and force SAML-only login method"
-            echo "  --nobuild  Skip building images (use existing images)"
+            echo "  --auto                Enable SSO auto-login and force SAML-only login method"
+            echo "  --with-storage        Enable the file storage + link-sharing feature"
+            echo "                        (required to test /share/<token> flows)"
+            echo "  --nobuild             Skip building images (use existing images)"
+            echo "  --language            Set system default locale (e.g. de-DE, sv-SE)"
+            echo "  --license-key <KEY>   Premium license key (skips the interactive prompt)"
+            echo "                        Equivalent to setting PREMIUM_KEY in the environment."
             exit 0
             ;;
         *)
-            echo -e "${RED}Unknown option: $arg${NC}"
+            echo -e "${RED}Unknown option: $1${NC}"
             exit 1
             ;;
     esac
@@ -58,12 +116,36 @@ if [ -z "$PREMIUM_KEY" ]; then
 fi
 
 if [ "$AUTO_LOGIN" = true ]; then
-    export PREMIUM_PROFEATURES_SSOAUTOLOGIN=true
+    export SECURITY_SSOAUTOLOGIN=true
     export SECURITY_LOGINMETHOD=saml2
     COMPOSE_UP_ARGS+=(--force-recreate)
     echo -e "${GREEN}✓ SSO auto-login enabled (SAML-only)${NC}"
     echo ""
 fi
+
+if [ "$WITH_STORAGE" = true ]; then
+    export STORAGE_ENABLED=true
+    export STORAGE_PROVIDER=local
+    export STORAGE_LOCAL_BASEPATH=/storage
+    export STORAGE_SHARING_ENABLED=true
+    export STORAGE_SHARING_LINKENABLED=true
+    export STORAGE_SHARING_EMAILENABLED=true
+    export STORAGE_SHARING_LINKEXPIRATIONDAYS=3
+    # storage.signing is a sibling of storage.sharing, not nested under it
+    export STORAGE_SIGNING_ENABLED=true
+    # Required for share-link creation (FileStorageService.isShareLinksEnabled)
+    export SYSTEM_FRONTENDURL="http://localhost:8080"
+    # Force recreate so env changes apply even with --nobuild
+    if [[ ! " ${COMPOSE_UP_ARGS[*]} " =~ " --force-recreate " ]]; then
+        COMPOSE_UP_ARGS+=(--force-recreate)
+    fi
+    echo -e "${GREEN}✓ Storage + link sharing enabled${NC}"
+    echo ""
+fi
+
+export SYSTEM_DEFAULTLOCALE="$DEFAULT_LANGUAGE"
+echo -e "${GREEN}✓ Default locale set to: ${SYSTEM_DEFAULTLOCALE}${NC}"
+echo ""
 
 echo -e "${YELLOW}▶ Starting Keycloak (SAML) containers...${NC}"
 docker-compose -f docker-compose-keycloak-saml.yml up "${COMPOSE_UP_ARGS[@]}" keycloak-saml-db keycloak-saml
@@ -171,6 +253,14 @@ echo -e "   1. Go to ${GREEN}http://localhost:8080${NC}"
 echo -e "   2. Click 'Login' and select SAML"
 echo -e "   3. Login with test credentials"
 echo ""
+if [ "$WITH_STORAGE" = true ]; then
+    echo -e "${BLUE}🔗 Test share links:${NC}"
+    echo -e "   1. Log in as ${GREEN}samluser@example.com${NC}, upload a PDF"
+    echo -e "   2. Create a share link from the file manager"
+    echo -e "   3. Open the share URL in an incognito/private window"
+    echo -e "   4. Verify you land on the share page (not the home page) after SSO"
+    echo ""
+fi
 echo -e "${BLUE}📊 View logs:${NC}"
 echo -e "   docker-compose -f docker-compose-keycloak-saml.yml logs -f"
 echo ""

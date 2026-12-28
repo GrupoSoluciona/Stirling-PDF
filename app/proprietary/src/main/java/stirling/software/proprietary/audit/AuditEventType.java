@@ -11,6 +11,8 @@ public enum AuditEventType {
     USER_FAILED_LOGIN("Failed login attempt"),
 
     // User/admin events - BASIC level
+    ORG_OWNERSHIP_CHANGE("Organization ownership changed"),
+
     USER_PROFILE_UPDATE("User or profile operation"),
 
     // System configuration events - STANDARD level
@@ -19,11 +21,20 @@ public enum AuditEventType {
     // File operations - STANDARD level
     FILE_OPERATION("File operation"),
 
+    // Storage encryption at rest - STANDARD level
+    STORAGE_ENCRYPTION("Storage encryption operation"),
+
     // PDF operations - STANDARD level
     PDF_PROCESS("PDF processing operation"),
 
+    // UI data requests - STANDARD level
+    UI_DATA("UI data request"),
+
     // HTTP requests - STANDARD level
-    HTTP_REQUEST("HTTP request");
+    HTTP_REQUEST("HTTP request"),
+
+    // MCP tool calls from AI assistants - STANDARD level
+    MCP_TOOL_CALL("MCP tool call");
 
     private final String description;
 
@@ -49,7 +60,7 @@ public enum AuditEventType {
             // If the exact enum name doesn't match, try finding a similar one
             for (AuditEventType eventType : values()) {
                 if (eventType.name().equalsIgnoreCase(type)
-                        || eventType.getDescription().equalsIgnoreCase(type)) {
+                        || eventType.description.equalsIgnoreCase(type)) {
                     return eventType;
                 }
             }

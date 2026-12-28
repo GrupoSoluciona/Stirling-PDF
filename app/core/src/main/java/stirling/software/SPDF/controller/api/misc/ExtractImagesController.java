@@ -1,29 +1,40 @@
 package stirling.software.SPDF.controller.api.misc;
 
-import java.awt.*;
+import java.awt.Graphics2D;
+import java.awt.Image;
 import java.awt.image.BufferedImage;
 import java.awt.image.RenderedImage;
-import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
-import java.util.Arrays;
+import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HashSet;
+import java.util.HexFormat;
+import java.util.IdentityHashMap;
+import java.util.List;
+import java.util.Map;
 import java.util.Set;
-import java.util.concurrent.ExecutionException;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
-import java.util.concurrent.Future;
 import java.util.zip.Deflater;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipOutputStream;
 
 import javax.imageio.ImageIO;
 
+import org.apache.pdfbox.cos.COSArray;
+import org.apache.pdfbox.cos.COSBase;
+import org.apache.pdfbox.cos.COSDictionary;
 import org.apache.pdfbox.cos.COSName;
+import org.apache.pdfbox.cos.COSObject;
+import org.apache.pdfbox.cos.COSStream;
+import org.apache.pdfbox.cos.COSString;
 import org.apache.pdfbox.pdmodel.PDDocument;
 import org.apache.pdfbox.pdmodel.PDPage;
 import org.apache.pdfbox.pdmodel.graphics.image.PDImageXObject;
+import org.springframework.core.io.Resource;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.ModelAttribute;
@@ -38,10 +49,16 @@ import stirling.software.SPDF.config.swagger.MultiFileResponse;
 import stirling.software.SPDF.model.api.PDFExtractImagesRequest;
 import stirling.software.common.annotations.AutoJobPostMapping;
 import stirling.software.common.annotations.api.MiscApi;
+import stirling.software.common.enumeration.ResourceWeight;
+import stirling.software.common.model.tool.ToolArity;
+import stirling.software.common.model.tool.ToolFormat;
+import stirling.software.common.model.tool.ToolIO;
 import stirling.software.common.service.CustomPDFDocumentFactory;
 import stirling.software.common.util.ExceptionUtils;
 import stirling.software.common.util.GeneralUtils;
-import stirling.software.common.util.ImageProcessingUtils;
+import stirling.software.common.util.ImageMemoryLimit;
+import stirling.software.common.util.TempFile;
+import stirling.software.common.util.TempFileManager;
 import stirling.software.common.util.WebResponseUtils;
 
 @MiscApi
@@ -49,207 +66,300 @@ import stirling.software.common.util.WebResponseUtils;
 @RequiredArgsConstructor
 public class ExtractImagesController {
 
-    private final CustomPDFDocumentFactory pdfDocumentFactory;
+    private static final int MAX_KEY_DEPTH = 32;
+    private static final int MAX_KEY_NODES = 4096;
 
-    @AutoJobPostMapping(consumes = MediaType.MULTIPART_FORM_DATA_VALUE, value = "/extract-images")
+    private static final Set<COSName> DECODE_RELEVANT_IMAGE_KEYS =
+            Set.of(
+                    COSName.BITS_PER_COMPONENT,
+                    COSName.COLORSPACE,
+                    COSName.DECODE,
+                    COSName.DECODE_PARMS,
+                    COSName.FILTER,
+                    COSName.HEIGHT,
+                    COSName.IMAGE_MASK,
+                    COSName.MASK,
+                    COSName.MATTE,
+                    COSName.SMASK,
+                    COSName.SMASK_IN_DATA,
+                    COSName.WIDTH);
+
+    private final CustomPDFDocumentFactory pdfDocumentFactory;
+    private final TempFileManager tempFileManager;
+
+    @AutoJobPostMapping(
+            consumes = MediaType.MULTIPART_FORM_DATA_VALUE,
+            value = "/extract-images",
+            resourceWeight = ResourceWeight.MEDIUM_WEIGHT)
     @MultiFileResponse
+    @ToolIO(produces = ToolFormat.IMAGE, arity = ToolArity.SIMO)
     @Operation(
             summary = "Extract images from a PDF file",
             description =
                     "This endpoint extracts images from a given PDF file and returns them in a zip"
-                            + " file. Users can specify the output image format. Input:PDF"
-                            + " Output:IMAGE/ZIP Type:SIMO")
-    public ResponseEntity<byte[]> extractImages(@ModelAttribute PDFExtractImagesRequest request)
-            throws IOException, InterruptedException, ExecutionException {
-        MultipartFile file = request.getFileInput();
-        String format = request.getFormat();
-        boolean allowDuplicates = Boolean.TRUE.equals(request.getAllowDuplicates());
-        PDDocument document = pdfDocumentFactory.load(file);
-
-        // Determine if multithreading should be used based on PDF size or number of pages
-        boolean useMultithreading = shouldUseMultithreading(file, document);
-
-        // Create ByteArrayOutputStream to write zip file to byte array
-        ByteArrayOutputStream baos = new ByteArrayOutputStream();
-
-        // Create ZipOutputStream to create zip file
-        ZipOutputStream zos = new ZipOutputStream(baos);
-
-        // Set compression level
-        zos.setLevel(Deflater.BEST_COMPRESSION);
-
-        String filename = GeneralUtils.removeExtension(file.getOriginalFilename());
-        Set<byte[]> processedImages = new HashSet<>();
-
-        if (useMultithreading) {
-            // Executor service to handle multithreading
-            ExecutorService executor =
-                    Executors.newFixedThreadPool(Runtime.getRuntime().availableProcessors());
-            Set<Future<Void>> futures = new HashSet<>();
-
-            // Safely iterate over each page, handling corrupt PDFs where page count might be wrong
-            try {
-                int pageCount = document.getPages().getCount();
-                log.debug("Document reports {} pages", pageCount);
-
-                int consecutiveFailures = 0;
-
-                for (int pgNum = 0; pgNum < pageCount; pgNum++) {
-                    try {
-                        PDPage page = document.getPage(pgNum);
-                        consecutiveFailures = 0; // Reset on success
-                        final int currentPageNum = pgNum + 1; // Convert to 1-based page numbering
-                        Future<Void> future =
-                                executor.submit(
-                                        () -> {
-                                            try {
-                                                // Call the image extraction method for each page
-                                                extractImagesFromPage(
-                                                        page,
-                                                        format,
-                                                        filename,
-                                                        currentPageNum,
-                                                        processedImages,
-                                                        zos,
-                                                        allowDuplicates);
-                                            } catch (Exception e) {
-                                                // Log the error and continue processing other pages
-                                                ExceptionUtils.logException(
-                                                        "image extraction from page "
-                                                                + currentPageNum,
-                                                        e);
-                                            }
-
-                                            return null; // Callable requires a return type
-                                        });
-
-                        // Add the Future object to the list to track completion
-                        futures.add(future);
-                    } catch (Exception e) {
-                        consecutiveFailures++;
-                        ExceptionUtils.logException("page access for page " + (pgNum + 1), e);
-
-                        if (consecutiveFailures >= 3) {
-                            log.warn("Stopping page iteration after 3 consecutive failures");
-                            break;
-                        }
-                    }
-                }
-            } catch (Exception e) {
-                ExceptionUtils.logException("page count determination", e);
-                throw e;
-            }
-
-            // Wait for all tasks to complete
-            for (Future<Void> future : futures) {
-                future.get();
-            }
-
-            // Close executor service
-            executor.shutdown();
-        } else {
-            // Single-threaded extraction
-            for (int pgNum = 0; pgNum < document.getPages().getCount(); pgNum++) {
-                PDPage page = document.getPage(pgNum);
-                extractImagesFromPage(
-                        page, format, filename, pgNum + 1, processedImages, zos, allowDuplicates);
-            }
-        }
-
-        // Close PDDocument and ZipOutputStream
-        document.close();
-        zos.close();
-
-        // Create ByteArrayResource from byte array
-        byte[] zipContents = baos.toByteArray();
-
-        return WebResponseUtils.baosToWebResponse(
-                baos, filename + "_extracted-images.zip", MediaType.APPLICATION_OCTET_STREAM);
-    }
-
-    private boolean shouldUseMultithreading(MultipartFile file, PDDocument document) {
-        // Criteria: Use multithreading if file size > 10MB or number of pages > 20
-        long fileSizeInMB = file.getSize() / (1024 * 1024);
-        int numberOfPages = document.getPages().getCount();
-        return fileSizeInMB > 10 || numberOfPages > 20;
-    }
-
-    private void extractImagesFromPage(
-            PDPage page,
-            String format,
-            String filename,
-            int pageNum,
-            Set<byte[]> processedImages,
-            ZipOutputStream zos,
-            boolean allowDuplicates)
+                            + " file. Users can specify the output image format.")
+    public ResponseEntity<Resource> extractImages(@ModelAttribute PDFExtractImagesRequest request)
             throws IOException {
-        MessageDigest md;
-        try {
-            md = MessageDigest.getInstance("MD5");
-        } catch (NoSuchAlgorithmException e) {
-            log.error("MD5 algorithm not available for extractImages hash.", e);
-            return;
+        MultipartFile file = request.getFileInput();
+        String imageFormat = request.getFormat();
+
+        String baseFilename = GeneralUtils.removeExtension(file.getOriginalFilename());
+        ImageFingerprints fingerprints = new ImageFingerprints();
+
+        TempFile zipFile = new TempFile(tempFileManager, ".zip");
+        try (ZipOutputStream zipStream =
+                        new ZipOutputStream(Files.newOutputStream(zipFile.getPath()));
+                PDDocument pdfDoc = pdfDocumentFactory.load(file)) {
+
+            zipStream.setLevel(Deflater.BEST_COMPRESSION);
+
+            int totalPages = pdfDoc.getNumberOfPages();
+            for (int pageIndex = 0; pageIndex < totalPages; pageIndex++) {
+                PDPage currentPage = pdfDoc.getPage(pageIndex);
+                extractAndAddImagesToZip(
+                        currentPage,
+                        imageFormat,
+                        baseFilename,
+                        pageIndex + 1,
+                        fingerprints,
+                        zipStream);
+            }
+        } catch (Exception e) {
+            zipFile.close();
+            throw e;
         }
+
+        return WebResponseUtils.zipFileToWebResponse(
+                zipFile, baseFilename + "_extracted-images.zip");
+    }
+
+    private void extractAndAddImagesToZip(
+            PDPage page,
+            String imageFormat,
+            String baseFilename,
+            int pageNumber,
+            ImageFingerprints fingerprints,
+            ZipOutputStream zipOutput)
+            throws IOException {
         if (page.getResources() == null || page.getResources().getXObjectNames() == null) {
             return;
         }
-        int count = 1;
-        for (COSName name : page.getResources().getXObjectNames()) {
+
+        int imageCount = 1;
+        for (COSName resourceName : page.getResources().getXObjectNames()) {
+            if (!page.getResources().isImageXObject(resourceName)) {
+                continue;
+            }
+
             try {
-                if (page.getResources().isImageXObject(name)) {
-                    PDImageXObject image = (PDImageXObject) page.getResources().getXObject(name);
-                    if (!allowDuplicates) {
-                        byte[] data = ImageProcessingUtils.getImageData(image.getImage());
-                        byte[] imageHash = md.digest(data);
-                        synchronized (processedImages) {
-                            if (processedImages.stream()
-                                    .anyMatch(hash -> Arrays.equals(hash, imageHash))) {
-                                continue; // Skip already processed images
-                            }
-                            processedImages.add(imageHash);
-                        }
-                    }
+                PDImageXObject imageObject =
+                        (PDImageXObject) page.getResources().getXObject(resourceName);
+                // Before fingerprinting, which reads the colour space: a JPEG 2000 image decodes
+                // in full to supply it.
+                ImageMemoryLimit.requireEmbeddedImageFits(imageObject);
 
-                    RenderedImage renderedImage = image.getImage();
-
-                    // Convert to standard RGB colorspace if needed
-                    BufferedImage bufferedImage = convertToRGB(renderedImage, format);
-
-                    // Write image to zip file
-                    String imageName = filename + "_page_" + pageNum + "_" + count++ + "." + format;
-                    synchronized (zos) {
-                        zos.putNextEntry(new ZipEntry(imageName));
-                        ByteArrayOutputStream imageBaos = new ByteArrayOutputStream();
-                        ImageIO.write(bufferedImage, format, imageBaos);
-                        zos.write(imageBaos.toByteArray());
-                        zos.closeEntry();
-                    }
+                if (!fingerprints.isFirstOccurrence(imageObject)) {
+                    continue;
                 }
+
+                RenderedImage sourceImage = imageObject.getImage();
+                RenderedImage outputImage = toWritableImage(sourceImage, imageFormat);
+
+                String imagePath =
+                        baseFilename
+                                + "_page_"
+                                + pageNumber
+                                + "_"
+                                + imageCount++
+                                + "."
+                                + imageFormat;
+
+                zipOutput.putNextEntry(new ZipEntry(imagePath));
+                if (!ImageIO.write(outputImage, imageFormat, zipOutput)) {
+                    throw ExceptionUtils.createIllegalArgumentException(
+                            "error.unsupportedImageFormat",
+                            "No image writer is available for format {0}.",
+                            imageFormat);
+                }
+                zipOutput.closeEntry();
+
             } catch (IOException e) {
-                ExceptionUtils.logException("image extraction", e);
+                ExceptionUtils.logException("image extraction failed", e);
                 throw ExceptionUtils.handlePdfException(e, "during image extraction");
             }
         }
     }
 
-    private BufferedImage convertToRGB(RenderedImage renderedImage, String format) {
-        int width = renderedImage.getWidth();
-        int height = renderedImage.getHeight();
-        BufferedImage rgbImage;
+    /**
+     * Per-document dedup state. A fingerprint is memoised against the image's COS object, so an
+     * XObject drawn on every page is digested once for the document rather than once per page, and
+     * an image that cannot be fingerprinted falls back to a key unique to that COS object, so it
+     * deduplicates against itself without ever colliding with another image.
+     */
+    static final class ImageFingerprints {
 
-        if ("png".equalsIgnoreCase(format)) {
-            rgbImage = new BufferedImage(width, height, BufferedImage.TYPE_INT_ARGB);
-        } else if ("jpeg".equalsIgnoreCase(format) || "jpg".equalsIgnoreCase(format)) {
-            rgbImage = new BufferedImage(width, height, BufferedImage.TYPE_INT_RGB);
-        } else if ("gif".equalsIgnoreCase(format)) {
-            rgbImage = new BufferedImage(width, height, BufferedImage.TYPE_BYTE_INDEXED);
-        } else {
-            rgbImage = new BufferedImage(width, height, BufferedImage.TYPE_INT_RGB);
+        private final Map<COSBase, String> keysByImage = new IdentityHashMap<>();
+        private final Set<String> extracted = new HashSet<>();
+        private int unfingerprintableImages;
+        private boolean failureLogged;
+
+        boolean isFirstOccurrence(PDImageXObject image) {
+            return extracted.add(keyFor(image));
         }
 
-        Graphics2D g = rgbImage.createGraphics();
-        g.drawImage((Image) renderedImage, 0, 0, null);
-        g.dispose();
-        return rgbImage;
+        String keyFor(PDImageXObject image) {
+            COSBase imageCos = image.getCOSObject();
+            String key = keysByImage.get(imageCos);
+            if (key == null) {
+                key = fingerprint(image);
+                keysByImage.put(imageCos, key);
+            }
+            return key;
+        }
+
+        private String fingerprint(PDImageXObject image) {
+            try {
+                return imageContentKey(image);
+            } catch (IOException | NoSuchAlgorithmException | RuntimeException e) {
+                if (!failureLogged) {
+                    failureLogged = true;
+                    log.warn("Could not fingerprint embedded image, deduplicating by identity", e);
+                }
+                return "identity:" + unfingerprintableImages++;
+            }
+        }
+    }
+
+    /**
+     * Content fingerprint identifying one embedded image, used to extract a repeated image only
+     * once. Folds in the encoded stream and the image dictionary entries decoding depends on -
+     * filters, colour space, decode array and masks - with indirect references resolved, so two
+     * copies of the same image match while two images that merely share encoded bytes do not.
+     * Entries that leave the decoded pixels unchanged, such as metadata and optional content, are
+     * ignored so they cannot defeat the dedup.
+     *
+     * @throws IOException when a stream cannot be read, or the object graph exceeds the walk's node
+     *     budget; the caller must fall back rather than treat the image as unique
+     */
+    private static String imageContentKey(PDImageXObject image)
+            throws IOException, NoSuchAlgorithmException {
+        MessageDigest digest = MessageDigest.getInstance("SHA-256");
+        KeyWalk walk = new KeyWalk();
+        digestValue(digest, image.getCOSObject(), walk, 0);
+        if (!image.isStencil()) {
+            digestValue(digest, image.getColorSpace().getCOSObject(), walk, 0);
+        }
+        return HexFormat.of().formatHex(digest.digest());
+    }
+
+    /**
+     * Bounds one fingerprint walk. An indirect object is expanded at most once per walk and the
+     * whole walk is capped at {@code MAX_KEY_NODES} nodes, so a shared sub-graph cannot be
+     * re-walked once per incoming edge and a crafted graph cannot fan out exponentially within the
+     * depth cap.
+     */
+    private static final class KeyWalk {
+
+        private final Set<Long> expanded = new HashSet<>();
+        private int remainingNodes = MAX_KEY_NODES;
+
+        private void enterNode() throws IOException {
+            if (--remainingNodes < 0) {
+                throw new IOException(
+                        "image object graph exceeds " + MAX_KEY_NODES + " fingerprint nodes");
+            }
+        }
+    }
+
+    private static void digestValue(MessageDigest digest, COSBase value, KeyWalk walk, int depth)
+            throws IOException {
+        if (value == null || depth > MAX_KEY_DEPTH) {
+            digest.update((byte) 'x');
+            return;
+        }
+        walk.enterNode();
+        switch (value) {
+            case COSObject reference -> {
+                if (!walk.expanded.add(reference.getObjectNumber())) {
+                    digest.update((byte) 'c');
+                    return;
+                }
+                digestValue(digest, reference.getObject(), walk, depth + 1);
+            }
+            case COSStream stream -> {
+                digest.update((byte) 's');
+                try (InputStream raw = stream.createRawInputStream()) {
+                    byte[] buffer = new byte[8192];
+                    for (int read; (read = raw.read(buffer)) != -1; ) {
+                        digest.update(buffer, 0, read);
+                    }
+                }
+                digestDictionary(digest, stream, walk, depth);
+            }
+            case COSDictionary dictionary -> {
+                digest.update((byte) 'd');
+                digestDictionary(digest, dictionary, walk, depth);
+            }
+            case COSArray array -> {
+                digest.update((byte) 'a');
+                for (int i = 0; i < array.size(); i++) {
+                    digestValue(digest, array.get(i), walk, depth + 1);
+                }
+            }
+            case COSString text -> {
+                digest.update((byte) 't');
+                digest.update(text.getBytes());
+            }
+            case COSName name -> {
+                digest.update((byte) 'n');
+                digest.update(name.getName().getBytes(StandardCharsets.UTF_8));
+            }
+            default -> {
+                digest.update((byte) 'v');
+                digest.update(value.toString().getBytes(StandardCharsets.UTF_8));
+            }
+        }
+    }
+
+    private static void digestDictionary(
+            MessageDigest digest, COSDictionary dictionary, KeyWalk walk, int depth)
+            throws IOException {
+        boolean imageDictionary = COSName.IMAGE.equals(dictionary.getCOSName(COSName.SUBTYPE));
+        List<COSName> keys = new ArrayList<>(dictionary.keySet());
+        keys.sort(Comparator.comparing(COSName::getName));
+        for (COSName key : keys) {
+            if (COSName.LENGTH.equals(key)) {
+                continue;
+            }
+            if (imageDictionary && !DECODE_RELEVANT_IMAGE_KEYS.contains(key)) {
+                continue;
+            }
+            digest.update(key.getName().getBytes(StandardCharsets.UTF_8));
+            digestValue(digest, dictionary.getItem(key), walk, depth + 1);
+        }
+    }
+
+    /**
+     * Returns an image ImageIO can write in {@code format}, reusing {@code source} when it is
+     * already compatible. Redrawing costs a second full-size buffer, so it is avoided when the
+     * decoded image already has the type the format needs.
+     */
+    private RenderedImage toWritableImage(RenderedImage source, String format) {
+        int requiredType =
+                "png".equalsIgnoreCase(format)
+                        ? BufferedImage.TYPE_INT_ARGB
+                        : BufferedImage.TYPE_INT_RGB;
+
+        if (source instanceof BufferedImage buffered && buffered.getType() == requiredType) {
+            return buffered;
+        }
+
+        BufferedImage result =
+                new BufferedImage(source.getWidth(), source.getHeight(), requiredType);
+        Graphics2D graphics = result.createGraphics();
+        graphics.drawImage((Image) source, 0, 0, null);
+        graphics.dispose();
+
+        return result;
     }
 }

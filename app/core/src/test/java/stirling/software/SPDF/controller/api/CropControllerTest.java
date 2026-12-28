@@ -1,9 +1,11 @@
 package stirling.software.SPDF.controller.api;
 
 import static org.assertj.core.api.Assertions.*;
+import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.*;
 
 import java.awt.image.BufferedImage;
+import java.io.File;
 import java.io.IOException;
 import java.lang.reflect.Method;
 import java.nio.file.Files;
@@ -25,6 +27,8 @@ import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.core.io.ByteArrayResource;
+import org.springframework.core.io.Resource;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
@@ -32,18 +36,44 @@ import org.springframework.mock.web.MockMultipartFile;
 
 import stirling.software.SPDF.model.api.general.CropPdfForm;
 import stirling.software.common.service.CustomPDFDocumentFactory;
+import stirling.software.common.util.TempFile;
+import stirling.software.common.util.TempFileManager;
 
 @ExtendWith(MockitoExtension.class)
 @DisplayName("CropController Tests")
 class CropControllerTest {
+    private static ResponseEntity<Resource> streamingOk(byte[] bytes) {
+        return ResponseEntity.ok(new ByteArrayResource(bytes));
+    }
+
+    private static byte[] drainBody(ResponseEntity<Resource> response) throws java.io.IOException {
+        java.io.ByteArrayOutputStream baos = new java.io.ByteArrayOutputStream();
+        try (java.io.InputStream __in = response.getBody().getInputStream()) {
+            __in.transferTo(baos);
+        }
+        return baos.toByteArray();
+    }
 
     @TempDir Path tempDir;
     @Mock private CustomPDFDocumentFactory pdfDocumentFactory;
+    @Mock private TempFileManager tempFileManager;
     @InjectMocks private CropController cropController;
     private TestPdfFactory pdfFactory;
 
     @BeforeEach
-    void setUp() {
+    void setUp() throws Exception {
+        lenient()
+                .when(tempFileManager.createManagedTempFile(anyString()))
+                .thenAnswer(
+                        inv -> {
+                            File f =
+                                    Files.createTempFile("test", inv.<String>getArgument(0))
+                                            .toFile();
+                            TempFile tf = mock(TempFile.class);
+                            lenient().when(tf.getFile()).thenReturn(f);
+                            lenient().when(tf.getPath()).thenReturn(f.toPath());
+                            return tf;
+                        });
         pdfFactory = new TestPdfFactory();
     }
 
@@ -73,6 +103,11 @@ class CropControllerTest {
             return this;
         }
 
+        CropRequestBuilder withPageNumbers(String pageNumbers) {
+            form.setPageNumbers(pageNumbers);
+            return this;
+        }
+
         CropPdfForm build() {
             return form;
         }
@@ -88,6 +123,32 @@ class CropControllerTest {
 
         MockMultipartFile createPdfWithContent(String filename, String content) throws IOException {
             return createPdf(filename, PDRectangle.LETTER, content);
+        }
+
+        MockMultipartFile createMultiPagePdf(String filename, int pages) throws IOException {
+            Path testPdfPath = tempDir.resolve(filename);
+
+            try (PDDocument doc = new PDDocument()) {
+                for (int i = 0; i < pages; i++) {
+                    PDPage page = new PDPage(PDRectangle.LETTER);
+                    doc.addPage(page);
+                    try (PDPageContentStream contentStream = new PDPageContentStream(doc, page)) {
+                        contentStream.beginText();
+                        contentStream.setFont(HELVETICA, 12);
+                        contentStream.newLineAtOffset(50, 50);
+                        contentStream.showText("Page " + (i + 1));
+                        contentStream.endText();
+                    }
+                }
+
+                doc.save(testPdfPath.toFile());
+            }
+
+            return new MockMultipartFile(
+                    "fileInput",
+                    filename,
+                    MediaType.APPLICATION_PDF_VALUE,
+                    Files.readAllBytes(testPdfPath));
         }
 
         MockMultipartFile createPdfWithSize(String filename, PDRectangle size) throws IOException {
@@ -171,13 +232,13 @@ class CropControllerTest {
                             .withAutoCrop(false)
                             .build();
 
-            PDDocument mockDocument = mock(PDDocument.class);
-            PDDocument newDocument = mock(PDDocument.class);
+            PDDocument mockDocument = spy(Loader.loadPDF(testFile.getBytes()));
+            PDDocument newDocument = spy(new PDDocument());
             when(pdfDocumentFactory.load(request)).thenReturn(mockDocument);
             when(pdfDocumentFactory.createNewDocumentBasedOnOldDocument(mockDocument))
                     .thenReturn(newDocument);
 
-            ResponseEntity<byte[]> response = cropController.cropPdf(request);
+            ResponseEntity<Resource> response = cropController.cropPdf(request);
 
             assertThat(response)
                     .isNotNull()
@@ -208,13 +269,13 @@ class CropControllerTest {
                             .withAutoCrop(false)
                             .build();
 
-            PDDocument mockDocument = mock(PDDocument.class);
-            PDDocument newDocument = mock(PDDocument.class);
+            PDDocument mockDocument = spy(Loader.loadPDF(testFile.getBytes()));
+            PDDocument newDocument = spy(new PDDocument());
             when(pdfDocumentFactory.load(request)).thenReturn(mockDocument);
             when(pdfDocumentFactory.createNewDocumentBasedOnOldDocument(mockDocument))
                     .thenReturn(newDocument);
 
-            ResponseEntity<byte[]> response = cropController.cropPdf(request);
+            ResponseEntity<Resource> response = cropController.cropPdf(request);
 
             assertThat(response).isNotNull();
             assertThat(response.getStatusCode()).isEqualTo(HttpStatus.OK);
@@ -223,6 +284,28 @@ class CropControllerTest {
             verify(pdfDocumentFactory).load(request);
             verify(mockDocument, times(1)).close();
             verify(newDocument, times(1)).close();
+        }
+
+        @Test
+        @DisplayName("Should reject a page selection that matches no page")
+        void shouldRejectEmptyPageSelection() throws IOException {
+            MockMultipartFile testFile = pdfFactory.createStandardPdf("test.pdf");
+            CropPdfForm request =
+                    new CropRequestBuilder()
+                            .withFile(testFile)
+                            .withCoordinates(50f, 50f, 512f, 692f)
+                            .withRemoveDataOutsideCrop(false)
+                            .withAutoCrop(false)
+                            .withPageNumbers("9")
+                            .build();
+
+            PDDocument mockDocument = mock(PDDocument.class);
+            when(mockDocument.getNumberOfPages()).thenReturn(3);
+            when(pdfDocumentFactory.load(request)).thenReturn(mockDocument);
+
+            assertThatThrownBy(() -> cropController.cropPdf(request))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("pages are numbered 1 to");
         }
     }
 
@@ -234,7 +317,7 @@ class CropControllerTest {
         private TestPdfFactory autoCropPdfFactory;
 
         @BeforeEach
-        void setUp() {
+        void setUp() throws Exception {
             autoCropPdfFactory = new TestPdfFactory();
         }
 
@@ -254,13 +337,13 @@ class CropControllerTest {
                 when(pdfDocumentFactory.createNewDocumentBasedOnOldDocument(sourceDoc))
                         .thenReturn(newDoc);
 
-                ResponseEntity<byte[]> response = cropController.cropPdf(request);
+                ResponseEntity<Resource> response = cropController.cropPdf(request);
 
                 assertThat(response).isNotNull();
                 assertThat(response.getStatusCode()).isEqualTo(HttpStatus.OK);
-                assertThat(response.getBody()).isNotEmpty();
+                assertThat(drainBody(response)).isNotEmpty();
 
-                try (PDDocument result = Loader.loadPDF(response.getBody())) {
+                try (PDDocument result = Loader.loadPDF(drainBody(response))) {
                     assertThat(result.getNumberOfPages()).isEqualTo(1);
 
                     PDPage page = result.getPage(0);
@@ -285,13 +368,13 @@ class CropControllerTest {
                 when(pdfDocumentFactory.createNewDocumentBasedOnOldDocument(sourceDoc))
                         .thenReturn(newDoc);
 
-                ResponseEntity<byte[]> response = cropController.cropPdf(request);
+                ResponseEntity<Resource> response = cropController.cropPdf(request);
 
                 assertThat(response).isNotNull();
                 assertThat(response.getStatusCode()).isEqualTo(HttpStatus.OK);
 
                 Assertions.assertNotNull(response.getBody());
-                try (PDDocument result = Loader.loadPDF(response.getBody())) {
+                try (PDDocument result = Loader.loadPDF(drainBody(response))) {
                     assertThat(result.getNumberOfPages()).isEqualTo(1);
                 }
             }
@@ -576,8 +659,8 @@ class CropControllerTest {
                             .withAutoCrop(false)
                             .build();
 
-            PDDocument mockDocument = mock(PDDocument.class);
-            PDDocument newDocument = mock(PDDocument.class);
+            PDDocument mockDocument = spy(Loader.loadPDF(testFile.getBytes()));
+            PDDocument newDocument = spy(new PDDocument());
             when(pdfDocumentFactory.load(request)).thenReturn(mockDocument);
             when(pdfDocumentFactory.createNewDocumentBasedOnOldDocument(mockDocument))
                     .thenReturn(newDocument);
@@ -589,8 +672,8 @@ class CropControllerTest {
         }
 
         @Test
-        @DisplayName("Should handle zero width or height")
-        void shouldHandleZeroDimensions() throws IOException {
+        @DisplayName("Should reject zero width or height instead of blanking the pages")
+        void shouldRejectZeroDimensions() throws IOException {
             MockMultipartFile testFile = pdfFactory.createStandardPdf("test.pdf");
             CropPdfForm request =
                     new CropRequestBuilder()
@@ -600,16 +683,9 @@ class CropControllerTest {
                             .withAutoCrop(false)
                             .build();
 
-            PDDocument mockDocument = mock(PDDocument.class);
-            PDDocument newDocument = mock(PDDocument.class);
-            when(pdfDocumentFactory.load(request)).thenReturn(mockDocument);
-            when(pdfDocumentFactory.createNewDocumentBasedOnOldDocument(mockDocument))
-                    .thenReturn(newDocument);
-
-            assertThatCode(() -> cropController.cropPdf(request)).doesNotThrowAnyException();
-
-            verify(mockDocument, times(1)).close();
-            verify(newDocument, times(1)).close();
+            assertThatThrownBy(() -> cropController.cropPdf(request))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("greater than 0");
         }
     }
 
@@ -642,16 +718,22 @@ class CropControllerTest {
                             .withAutoCrop(false)
                             .build();
 
-            PDDocument mockDocument = mock(PDDocument.class);
-            PDDocument newDocument = mock(PDDocument.class);
+            PDDocument mockDocument = spy(Loader.loadPDF(testFile.getBytes()));
+            PDDocument newDocument = spy(new PDDocument());
             when(pdfDocumentFactory.load(request)).thenReturn(mockDocument);
             when(pdfDocumentFactory.createNewDocumentBasedOnOldDocument(mockDocument))
                     .thenReturn(newDocument);
 
-            ResponseEntity<byte[]> response = cropController.cropPdf(request);
+            ResponseEntity<Resource> response = cropController.cropPdf(request);
 
             assertThat(response).isNotNull();
             assertThat(response.getStatusCode()).isEqualTo(HttpStatus.OK);
+            try (PDDocument cropped = Loader.loadPDF(drainBody(response))) {
+                assertThat(cropped.getNumberOfPages()).isEqualTo(1);
+                PDRectangle box = cropped.getPage(0).getMediaBox();
+                assertThat(box.getWidth()).isEqualTo(expectedWidth);
+                assertThat(box.getHeight()).isEqualTo(expectedHeight);
+            }
         }
 
         @ParameterizedTest
@@ -670,17 +752,99 @@ class CropControllerTest {
                             .withAutoCrop(false)
                             .build();
 
-            PDDocument mockDocument = mock(PDDocument.class);
-            PDDocument newDocument = mock(PDDocument.class);
+            PDDocument mockDocument = spy(Loader.loadPDF(testFile.getBytes()));
+            PDDocument newDocument = spy(new PDDocument());
             when(pdfDocumentFactory.load(request)).thenReturn(mockDocument);
             when(pdfDocumentFactory.createNewDocumentBasedOnOldDocument(mockDocument))
                     .thenReturn(newDocument);
 
-            ResponseEntity<byte[]> response = cropController.cropPdf(request);
+            ResponseEntity<Resource> response = cropController.cropPdf(request);
 
             assertThat(response.getStatusCode()).isEqualTo(HttpStatus.OK);
             verify(mockDocument, times(1)).close();
             verify(newDocument, times(1)).close();
+        }
+    }
+
+    @Nested
+    @DisplayName("Page Selection")
+    @Tag("integration")
+    class SinglePageCropTests {
+
+        @Test
+        @DisplayName("Only the selected page is cropped; the rest keep their original size")
+        void shouldCropOnlySelectedPage() throws IOException {
+            MockMultipartFile testFile = pdfFactory.createMultiPagePdf("multi.pdf", 3);
+            CropPdfForm request =
+                    new CropRequestBuilder()
+                            .withFile(testFile)
+                            .withCoordinates(50f, 50f, 300f, 400f)
+                            .withPageNumbers("2")
+                            .withRemoveDataOutsideCrop(false)
+                            .withAutoCrop(false)
+                            .build();
+
+            try (PDDocument sourceDoc = Loader.loadPDF(testFile.getBytes());
+                    PDDocument newDoc = new PDDocument()) {
+                when(pdfDocumentFactory.load(request)).thenReturn(sourceDoc);
+                when(pdfDocumentFactory.createNewDocumentBasedOnOldDocument(sourceDoc))
+                        .thenReturn(newDoc);
+
+                ResponseEntity<Resource> response = cropController.cropPdf(request);
+
+                assertThat(response.getStatusCode()).isEqualTo(HttpStatus.OK);
+                try (PDDocument result = Loader.loadPDF(drainBody(response))) {
+                    assertThat(result.getNumberOfPages()).isEqualTo(3);
+
+                    assertThat(result.getPage(0).getMediaBox().getWidth())
+                            .isEqualTo(PDRectangle.LETTER.getWidth());
+                    assertThat(result.getPage(0).getMediaBox().getHeight())
+                            .isEqualTo(PDRectangle.LETTER.getHeight());
+
+                    assertThat(result.getPage(1).getMediaBox().getWidth())
+                            .isCloseTo(300f, within(0.01f));
+                    assertThat(result.getPage(1).getMediaBox().getHeight())
+                            .isCloseTo(400f, within(0.01f));
+
+                    assertThat(result.getPage(2).getMediaBox().getWidth())
+                            .isEqualTo(PDRectangle.LETTER.getWidth());
+                    assertThat(result.getPage(2).getMediaBox().getHeight())
+                            .isEqualTo(PDRectangle.LETTER.getHeight());
+                }
+            }
+        }
+
+        @Test
+        @DisplayName("Legacy clients that omit pageNumbers still crop every page")
+        void shouldCropAllPagesWhenPageNumbersOmitted() throws IOException {
+            MockMultipartFile testFile = pdfFactory.createMultiPagePdf("multi.pdf", 3);
+            CropPdfForm request =
+                    new CropRequestBuilder()
+                            .withFile(testFile)
+                            .withCoordinates(50f, 50f, 300f, 400f)
+                            .withRemoveDataOutsideCrop(false)
+                            .withAutoCrop(false)
+                            .build();
+
+            try (PDDocument sourceDoc = Loader.loadPDF(testFile.getBytes());
+                    PDDocument newDoc = new PDDocument()) {
+                when(pdfDocumentFactory.load(request)).thenReturn(sourceDoc);
+                when(pdfDocumentFactory.createNewDocumentBasedOnOldDocument(sourceDoc))
+                        .thenReturn(newDoc);
+
+                ResponseEntity<Resource> response = cropController.cropPdf(request);
+
+                assertThat(response.getStatusCode()).isEqualTo(HttpStatus.OK);
+                try (PDDocument result = Loader.loadPDF(drainBody(response))) {
+                    assertThat(result.getNumberOfPages()).isEqualTo(3);
+                    for (int i = 0; i < result.getNumberOfPages(); i++) {
+                        assertThat(result.getPage(i).getMediaBox().getWidth())
+                                .isCloseTo(300f, within(0.01f));
+                        assertThat(result.getPage(i).getMediaBox().getHeight())
+                                .isCloseTo(400f, within(0.01f));
+                    }
+                }
+            }
         }
     }
 }

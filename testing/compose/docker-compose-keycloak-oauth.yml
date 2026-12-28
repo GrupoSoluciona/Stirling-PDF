@@ -36,6 +36,7 @@ services:
       - "9080:8080"
     volumes:
       - ./keycloak-realm-oauth.json:/opt/keycloak/data/import/realm-export.json:ro
+      - ./keycloak-realm-oauth-adfs.json:/opt/keycloak/data/import/realm-adfs.json:ro
     depends_on:
       keycloak-oauth-db:
         condition: service_healthy
@@ -55,10 +56,10 @@ services:
       context: ../..
       dockerfile: docker/embedded/Dockerfile
     extra_hosts:
-      - "localhost:host-gateway"
-      - "${KEYCLOAK_HOST:-kubernetes.docker.internal}:host-gateway"
+      localhost: host-gateway
+      kubernetes.docker.internal: host-gateway
     healthcheck:
-      test: ["CMD-SHELL", "curl -f http://localhost:8080/api/v1/info/status | grep -q 'UP'"]
+      test: ["CMD-SHELL", "curl -f http://localhost:8080$${SYSTEM_ROOTURIPATH:-''}/api/v1/info/status | grep -q 'UP'"]
       interval: 5s
       timeout: 10s
       retries: 30
@@ -71,13 +72,15 @@ services:
     environment:
       # Basic settings
       DOCKER_ENABLE_SECURITY: "true"
+      # A fresh server signs in as the default admin and hides the SSO buttons.
+      SYSTEM_SETUPCOMPLETED: "true"
       SECURITY_ENABLELOGIN: "true"
       SECURITY_LOGINMETHOD: "${SECURITY_LOGINMETHOD:-all}"
       SYSTEM_DEFAULTLOCALE: en-US
       SYSTEM_BACKENDURL: "http://localhost:8080"
       PREMIUM_KEY: "${PREMIUM_KEY:-00000000-0000-0000-0000-000000000000}"
       PREMIUM_ENABLED: "true"
-      PREMIUM_PROFEATURES_SSOAUTOLOGIN: "${PREMIUM_PROFEATURES_SSOAUTOLOGIN:-false}"
+      SECURITY_SSOAUTOLOGIN: "${SECURITY_SSOAUTOLOGIN:-false}"
       UI_APPNAME: Stirling-PDF OAuth Test
       UI_HOMEDESCRIPTION: Keycloak OAuth2/OIDC Test Instance
       UI_APPNAMENAVBAR: Stirling-PDF OAuth
@@ -100,9 +103,6 @@ services:
       LOGGING_LEVEL_ORG_SPRINGFRAMEWORK_SECURITY_OAUTH2: DEBUG
       LOGGING_LEVEL_ORG_SPRINGFRAMEWORK_SECURITY: DEBUG
 
-      # LibreOffice settings
-      PROCESS_EXECUTOR_AUTO_UNO_SERVER: "true"
-      PROCESS_EXECUTOR_SESSION_LIMIT_LIBRE_OFFICE_SESSION_LIMIT: "1"
 
       # Permissions
       PUID: 1002

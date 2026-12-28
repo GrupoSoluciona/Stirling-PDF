@@ -2,20 +2,15 @@ package stirling.software.SPDF.controller.api.converters;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
-import java.io.StringWriter;
-import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.List;
-import java.util.Locale;
 import java.util.zip.ZipEntry;
+import java.util.zip.ZipInputStream;
 import java.util.zip.ZipOutputStream;
 
-import org.apache.commons.csv.CSVFormat;
-import org.apache.commons.csv.QuoteMode;
 import org.apache.pdfbox.pdmodel.PDDocument;
-import org.springframework.http.ContentDisposition;
-import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.ModelAttribute;
@@ -23,112 +18,119 @@ import org.springframework.web.bind.annotation.ModelAttribute;
 import io.swagger.v3.oas.annotations.Operation;
 
 import lombok.RequiredArgsConstructor;
-import lombok.extern.slf4j.Slf4j;
 
 import stirling.software.SPDF.config.swagger.CsvConversionResponse;
-import stirling.software.SPDF.model.api.PDFWithPageNums;
-import stirling.software.SPDF.pdf.FlexibleCSVWriter;
+import stirling.software.SPDF.model.api.converters.PdfToCsvRequest;
+import stirling.software.SPDF.service.OfficeConversionService;
 import stirling.software.common.annotations.AutoJobPostMapping;
 import stirling.software.common.annotations.api.ConvertApi;
+import stirling.software.common.enumeration.ResourceWeight;
+import stirling.software.common.model.tool.ToolArity;
+import stirling.software.common.model.tool.ToolFormat;
+import stirling.software.common.model.tool.ToolIO;
 import stirling.software.common.service.CustomPDFDocumentFactory;
 import stirling.software.common.util.GeneralUtils;
-
-import technology.tabula.ObjectExtractor;
-import technology.tabula.Page;
-import technology.tabula.Table;
-import technology.tabula.extractors.SpreadsheetExtractionAlgorithm;
+import stirling.software.common.util.TempFile;
+import stirling.software.common.util.TempFileManager;
+import stirling.software.common.util.WebResponseUtils;
+import stirling.software.officeconvert.OfficeConvert;
+import stirling.software.officeconvert.PdfToXlsx;
 
 @ConvertApi
-@Slf4j
 @RequiredArgsConstructor
 public class ExtractCSVController {
 
     private final CustomPDFDocumentFactory pdfDocumentFactory;
+    private final TempFileManager tempFileManager;
+    private final OfficeConversionService officeConversionService;
 
-    @AutoJobPostMapping(value = "/pdf/csv", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
+    private static final MediaType CSV = MediaType.parseMediaType("text/csv");
+
+    @AutoJobPostMapping(
+            value = "/pdf/csv",
+            consumes = MediaType.MULTIPART_FORM_DATA_VALUE,
+            resourceWeight = ResourceWeight.LARGE_WEIGHT)
     @CsvConversionResponse
+    @ToolIO(produces = ToolFormat.CSV, arity = ToolArity.SIMO)
     @Operation(
-            summary = "Extracts a CSV document from a PDF",
+            summary = "Extracts the tables in a PDF to CSV",
             description =
-                    "This operation takes an input PDF file and returns CSV file of whole page."
-                            + " Input:PDF Output:CSV Type:SISO")
-    public ResponseEntity<?> pdfToCsv(@ModelAttribute PDFWithPageNums request) throws Exception {
-        String baseName = getBaseName(request.getFileInput().getOriginalFilename());
-        List<CsvEntry> csvEntries = new ArrayList<>();
+                    "Extracts the tables from the selected pages of a PDF. By default each table"
+                            + " is its own CSV, zipped when there is more than one; with"
+                            + " singleFile, every table goes in one CSV with a blank line between"
+                            + " tables. Tables are found with or without ruled borders, and a"
+                            + " table that continues across pages stays one table. Scanned pages"
+                            + " need OCR first.")
+    public ResponseEntity<?> pdfToCsv(@ModelAttribute PdfToCsvRequest request) throws Exception {
+        String baseName =
+                GeneralUtils.removeExtension(request.getFileInput().getOriginalFilename());
+        boolean singleFile = request.isSingleFile();
 
+        TempFile tempOut = tempFileManager.createManagedTempFile(singleFile ? ".csv" : ".zip");
         try (PDDocument document = pdfDocumentFactory.load(request)) {
             List<Integer> pages = request.getPageNumbersList(document, true);
-            SpreadsheetExtractionAlgorithm sea = new SpreadsheetExtractionAlgorithm();
-            CSVFormat format =
-                    CSVFormat.EXCEL.builder().setEscape('"').setQuoteMode(QuoteMode.ALL).build();
-
-            for (int pageNum : pages) {
-                try (ObjectExtractor extractor = new ObjectExtractor(document)) {
-                    log.info("{}", pageNum);
-                    Page page = extractor.extract(pageNum);
-                    List<Table> tables = sea.extract(page);
-
-                    for (int i = 0; i < tables.size(); i++) {
-                        StringWriter sw = new StringWriter();
-                        FlexibleCSVWriter csvWriter = new FlexibleCSVWriter(format);
-                        csvWriter.write(sw, Collections.singletonList(tables.get(i)));
-
-                        String entryName = generateEntryName(baseName, pageNum, i + 1);
-                        csvEntries.add(new CsvEntry(entryName, sw.toString()));
-                    }
-                }
-            }
-
-            if (csvEntries.isEmpty()) {
+            if (pages.isEmpty()) {
+                tempOut.close();
                 return ResponseEntity.noContent().build();
-            } else if (csvEntries.size() == 1) {
-                return createCsvResponse(csvEntries.get(0), baseName);
-            } else {
-                return createZipResponse(csvEntries, baseName);
             }
-        }
-    }
-
-    private ResponseEntity<byte[]> createZipResponse(List<CsvEntry> entries, String baseName)
-            throws IOException {
-        ByteArrayOutputStream baos = new ByteArrayOutputStream();
-        try (ZipOutputStream zipOut = new ZipOutputStream(baos)) {
-            for (CsvEntry entry : entries) {
-                ZipEntry zipEntry = new ZipEntry(entry.filename());
-                zipOut.putNextEntry(zipEntry);
-                zipOut.write(entry.content().getBytes(StandardCharsets.UTF_8));
-                zipOut.closeEntry();
-            }
+            OfficeConvert.Settings settings =
+                    officeConversionService.settings(request.getTableDetection());
+            officeConversionService.convertPages(
+                    document,
+                    pages,
+                    tempOut.getPath(),
+                    "csv",
+                    singleFile ? settings : settings.csvFiles(PdfToXlsx.CsvFiles.PER_TABLE));
+        } catch (Exception e) {
+            tempOut.close();
+            throw e;
         }
 
-        HttpHeaders headers = new HttpHeaders();
-        headers.setContentDisposition(
-                ContentDisposition.builder("attachment")
-                        .filename(baseName + "_extracted.zip")
-                        .build());
-        headers.setContentType(MediaType.parseMediaType("application/zip"));
-
-        return ResponseEntity.ok().headers(headers).body(baos.toByteArray());
+        if (singleFile) {
+            if (!OfficeConversionService.hasValues(tempOut.getPath())) {
+                tempOut.close();
+                return ResponseEntity.noContent().build();
+            }
+            return WebResponseUtils.fileToWebResponse(tempOut, baseName + "_extracted.csv", CSV);
+        }
+        List<byte[]> tables;
+        try {
+            tables = tablesInOrder(tempOut.getPath());
+        } finally {
+            tempOut.close();
+        }
+        if (tables.isEmpty()) {
+            return ResponseEntity.noContent().build();
+        }
+        if (tables.size() == 1) {
+            return WebResponseUtils.bytesToWebResponse(
+                    tables.getFirst(), baseName + "_extracted.csv", CSV);
+        }
+        return WebResponseUtils.bytesToWebResponse(
+                zip(tables, baseName),
+                baseName + "_extracted.zip",
+                MediaType.APPLICATION_OCTET_STREAM);
     }
 
-    private ResponseEntity<String> createCsvResponse(CsvEntry entry, String baseName) {
-        HttpHeaders headers = new HttpHeaders();
-        headers.setContentDisposition(
-                ContentDisposition.builder("attachment")
-                        .filename(baseName + "_extracted.csv")
-                        .build());
-        headers.setContentType(MediaType.parseMediaType("text/csv"));
-
-        return ResponseEntity.ok().headers(headers).body(entry.content());
+    private static List<byte[]> tablesInOrder(Path zip) throws IOException {
+        List<byte[]> tables = new ArrayList<>();
+        try (ZipInputStream in = new ZipInputStream(Files.newInputStream(zip))) {
+            while (in.getNextEntry() != null) {
+                tables.add(in.readAllBytes());
+            }
+        }
+        return tables;
     }
 
-    private String generateEntryName(String baseName, int pageNum, int tableIndex) {
-        return String.format(Locale.ROOT, "%s_p%d_t%d.csv", baseName, pageNum, tableIndex);
+    private static byte[] zip(List<byte[]> tables, String baseName) throws IOException {
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        try (ZipOutputStream zip = new ZipOutputStream(bytes)) {
+            for (int i = 0; i < tables.size(); i++) {
+                zip.putNextEntry(new ZipEntry(baseName + "_t" + (i + 1) + ".csv"));
+                zip.write(tables.get(i));
+                zip.closeEntry();
+            }
+        }
+        return bytes.toByteArray();
     }
-
-    private String getBaseName(String filename) {
-        return GeneralUtils.removeExtension(filename);
-    }
-
-    private record CsvEntry(String filename, String content) {}
 }

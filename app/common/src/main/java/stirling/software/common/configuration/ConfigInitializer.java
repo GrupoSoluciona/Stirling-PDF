@@ -7,9 +7,9 @@ import java.net.URISyntaxException;
 import java.net.URL;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.Paths;
 import java.nio.file.StandardCopyOption;
 import java.util.List;
+import java.util.Map;
 
 import lombok.extern.slf4j.Slf4j;
 
@@ -25,21 +25,33 @@ public class ConfigInitializer {
 
     private static final int MIN_SETTINGS_FILE_LINES = 31;
 
+    // Settings whose shipped default changed; a file still holding an old default gets the new one.
+    static final Map<List<String>, List<?>> SUPERSEDED_DEFAULTS =
+            Map.of(
+                    List.of("mcp", "fileUrlAllowedHosts"),
+                    List.of(List.of("oaiusercontent.com", "openai.com", "chatgpt.com")),
+                    List.of("legal", "termsAndConditions"),
+                    List.of(
+                            "https://www.stirlingpdf.com/terms",
+                            "https://www.stirlingpdf.com/terms-and-conditions"),
+                    List.of("legal", "privacyPolicy"),
+                    List.of("https://www.stirlingpdf.com/privacy-policy"));
+
     public void ensureConfigExists() throws IOException, URISyntaxException {
         // 1) If settings file doesn't exist, create from template
-        Path destPath = Paths.get(InstallationPathConfig.getSettingsPath());
+        Path destPath = Path.of(InstallationPathConfig.getSettingsPath());
 
         boolean settingsFileExists = Files.exists(destPath);
 
         long lineCount = settingsFileExists ? Files.readAllLines(destPath).size() : 0;
 
-        log.info("Current settings file line count: {}", lineCount);
+        log.debug("Current settings file line count: {}", lineCount);
 
         if (!settingsFileExists || lineCount < MIN_SETTINGS_FILE_LINES) {
             if (settingsFileExists) {
                 // move settings.yml to settings.yml.{timestamp}.bak
                 Path backupPath =
-                        Paths.get(
+                        Path.of(
                                 InstallationPathConfig.getSettingsPath()
                                         + "."
                                         + System.currentTimeMillis()
@@ -80,9 +92,19 @@ public class ConfigInitializer {
             YamlHelper settingsFile = new YamlHelper(settingTempPath);
 
             migrateEnterpriseEditionToPremium(settingsFile, settingsTemplateFile);
+            migrateProFeaturesKeyCasing(settingsFile, settingsTemplateFile);
+            boolean ssoAutoLoginMigrated =
+                    migrateSsoAutoLoginToSecurity(settingsFile, settingsTemplateFile);
+            boolean defaultsUpgraded =
+                    upgradeSupersededDefaults(settingsFile, settingsTemplateFile);
+            boolean setupCompletedMigrated =
+                    markExistingServerSetUp(settingsFile, settingsTemplateFile);
 
             boolean changesMade =
-                    settingsTemplateFile.updateValuesFromYaml(settingsFile, settingsTemplateFile);
+                    settingsTemplateFile.updateValuesFromYaml(settingsFile, settingsTemplateFile)
+                            || ssoAutoLoginMigrated
+                            || defaultsUpgraded
+                            || setupCompletedMigrated;
             if (changesMade) {
                 settingsTemplateFile.save(destPath);
                 log.info("Settings file updated based on template changes.");
@@ -95,7 +117,7 @@ public class ConfigInitializer {
         }
 
         // 3) Ensure custom settings file exists
-        Path customSettingsPath = Paths.get(InstallationPathConfig.getCustomSettingsPath());
+        Path customSettingsPath = Path.of(InstallationPathConfig.getCustomSettingsPath());
         if (Files.notExists(customSettingsPath)) {
             Files.createFile(customSettingsPath);
             log.info("Created custom_settings file: {}", customSettingsPath);
@@ -114,33 +136,80 @@ public class ConfigInitializer {
                     List.of("premium", "key"),
                     yaml.getValueByExactKeyPath("enterpriseEdition", "key"));
         }
-        if (yaml.getValueByExactKeyPath("enterpriseEdition", "SSOAutoLogin") != null) {
-            template.updateValue(
-                    List.of("premium", "proFeatures", "SSOAutoLogin"),
-                    yaml.getValueByExactKeyPath("enterpriseEdition", "SSOAutoLogin"));
-        }
         if (yaml.getValueByExactKeyPath("enterpriseEdition", "CustomMetadata", "autoUpdateMetadata")
                 != null) {
             template.updateValue(
-                    List.of("premium", "proFeatures", "CustomMetadata", "autoUpdateMetadata"),
+                    List.of("premium", "proFeatures", "customMetadata", "autoUpdateMetadata"),
                     yaml.getValueByExactKeyPath(
                             "enterpriseEdition", "CustomMetadata", "autoUpdateMetadata"));
         }
         if (yaml.getValueByExactKeyPath("enterpriseEdition", "CustomMetadata", "author") != null) {
             template.updateValue(
-                    List.of("premium", "proFeatures", "CustomMetadata", "author"),
+                    List.of("premium", "proFeatures", "customMetadata", "author"),
                     yaml.getValueByExactKeyPath("enterpriseEdition", "CustomMetadata", "author"));
         }
         if (yaml.getValueByExactKeyPath("enterpriseEdition", "CustomMetadata", "creator") != null) {
             template.updateValue(
-                    List.of("premium", "proFeatures", "CustomMetadata", "creator"),
+                    List.of("premium", "proFeatures", "customMetadata", "creator"),
                     yaml.getValueByExactKeyPath("enterpriseEdition", "CustomMetadata", "creator"));
         }
         if (yaml.getValueByExactKeyPath("enterpriseEdition", "CustomMetadata", "producer")
                 != null) {
             template.updateValue(
-                    List.of("premium", "proFeatures", "CustomMetadata", "producer"),
+                    List.of("premium", "proFeatures", "customMetadata", "producer"),
                     yaml.getValueByExactKeyPath("enterpriseEdition", "CustomMetadata", "producer"));
         }
+    }
+
+    // TODO: Remove post migration
+    void migrateProFeaturesKeyCasing(YamlHelper yaml, YamlHelper template) {
+        for (String field : List.of("autoUpdateMetadata", "author", "creator", "producer")) {
+            Object value =
+                    yaml.getValueByExactKeyPath("premium", "proFeatures", "CustomMetadata", field);
+            if (value != null) {
+                template.updateValue(
+                        List.of("premium", "proFeatures", "customMetadata", field), value);
+            }
+        }
+    }
+
+    boolean migrateSsoAutoLoginToSecurity(YamlHelper yaml, YamlHelper template) {
+        if (yaml.getValueByExactKeyPath("security", "ssoAutoLogin") != null) {
+            return false;
+        }
+        for (List<String> path :
+                List.of(
+                        List.of("premium", "proFeatures", "ssoAutoLogin"),
+                        List.of("premium", "proFeatures", "SSOAutoLogin"),
+                        List.of("enterpriseEdition", "ssoAutoLogin"),
+                        List.of("enterpriseEdition", "SSOAutoLogin"))) {
+            Object value = yaml.getValueByExactKeyPath(path.toArray(String[]::new));
+            if (value != null) {
+                return template.updateValue(List.of("security", "ssoAutoLogin"), value);
+            }
+        }
+        return false;
+    }
+
+    /** Replaces untouched old defaults with the template's; values users chose are kept. */
+    boolean upgradeSupersededDefaults(YamlHelper yaml, YamlHelper template) {
+        boolean changed = false;
+        for (Map.Entry<List<String>, List<?>> e : SUPERSEDED_DEFAULTS.entrySet()) {
+            String[] path = e.getKey().toArray(String[]::new);
+            Object current = yaml.getValueByExactKeyPath(path);
+            Object fresh = template.getValueByExactKeyPath(path);
+            if (current != null && fresh != null && e.getValue().contains(current)) {
+                changed |= yaml.updateValue(e.getKey(), fresh);
+            }
+        }
+        return changed;
+    }
+
+    /** A settings file from before the wizard lacks setupCompleted: that server is set up. */
+    boolean markExistingServerSetUp(YamlHelper yaml, YamlHelper template) {
+        if (yaml.getValueByExactKeyPath("system", "setupCompleted") != null) {
+            return false;
+        }
+        return template.updateValue(List.of("system", "setupCompleted"), true);
     }
 }

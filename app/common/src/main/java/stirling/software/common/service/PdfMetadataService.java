@@ -5,8 +5,14 @@ import java.time.ZoneId;
 import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.Calendar;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
 
+import org.apache.pdfbox.cos.COSName;
 import org.apache.pdfbox.pdmodel.PDDocument;
+import org.apache.pdfbox.pdmodel.PDDocumentInformation;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.stereotype.Service;
@@ -17,10 +23,31 @@ import stirling.software.common.model.PdfMetadata;
 @Service
 public class PdfMetadataService {
 
+    /** ({@code {labels}}). Written by the classify-and-label tool. */
+    public static final String CLASSIFICATION_KEY = "StirlingPDFClassification";
+
+    private static final Set<String> STANDARD_INFO_KEYS =
+            Set.of(
+                    "Title",
+                    "Author",
+                    "Subject",
+                    "Keywords",
+                    "Creator",
+                    "Producer",
+                    "CreationDate",
+                    "ModDate",
+                    "Trapped");
+
+    private static final Set<String> PDFX_DECLARATION_KEYS =
+            Set.of("GTS_PDFXVersion", "GTS_PDFXConformance");
+
     private final ApplicationProperties applicationProperties;
     private final String stirlingPDFLabel;
     private final UserServiceInterface userService;
     private final boolean runningProOrHigher;
+
+    @Autowired(required = false)
+    private LicenseServiceInterface licenseService;
 
     public PdfMetadataService(
             ApplicationProperties applicationProperties,
@@ -110,6 +137,10 @@ public class PdfMetadataService {
                 .build();
     }
 
+    private boolean hasPaidPlan() {
+        return licenseService == null ? runningProOrHigher : licenseService.isRunningProOrHigher();
+    }
+
     private void setNewDocumentMetadata(PDDocument pdf, PdfMetadata pdfMetadata) {
 
         String creator = stirlingPDFLabel;
@@ -119,7 +150,7 @@ public class PdfMetadataService {
                         .getProFeatures()
                         .getCustomMetadata()
                         .isAutoUpdateMetadata()
-                && runningProOrHigher) {
+                && hasPaidPlan()) {
 
             creator =
                     applicationProperties
@@ -160,7 +191,7 @@ public class PdfMetadataService {
                         .getProFeatures()
                         .getCustomMetadata()
                         .isAutoUpdateMetadata()
-                && runningProOrHigher) {
+                && hasPaidPlan()) {
             author =
                     applicationProperties
                             .getPremium()
@@ -169,9 +200,77 @@ public class PdfMetadataService {
                             .getAuthor();
 
             if (userService != null) {
-                author = author.replace("username", userService.getCurrentUsername());
+                String username = userService.getCurrentUsername();
+                if (username != null) {
+                    author = author.replace("username", username);
+                }
             }
         }
         pdf.getDocumentInformation().setAuthor(author);
+    }
+
+    /**
+     * Write the document classifier's JSON result into the custom Info-dictionary field {@link
+     * #CLASSIFICATION_KEY}, leaving all other metadata untouched.
+     */
+    public void setClassificationMetadata(PDDocument pdf, String classificationJson) {
+        PDDocumentInformation info = pdf.getDocumentInformation();
+        info.setCustomMetadataValue(CLASSIFICATION_KEY, classificationJson);
+        pdf.setDocumentInformation(info);
+    }
+
+    public static Map<String, String> readCustomInfo(PDDocument pdf) {
+        Map<String, String> entries = new LinkedHashMap<>();
+        PDDocumentInformation info = pdf.getDocumentInformation();
+        for (String key : info.getMetadataKeys()) {
+            if (STANDARD_INFO_KEYS.contains(key) || PDFX_DECLARATION_KEYS.contains(key)) {
+                continue;
+            }
+            String value = info.getCustomMetadataValue(key);
+            if (value != null) {
+                entries.put(key, value);
+            }
+        }
+        return entries;
+    }
+
+    public static void writeCustomInfo(PDDocument pdf, Map<String, String> entries) {
+        if (entries.isEmpty()) {
+            return;
+        }
+        PDDocumentInformation info = pdf.getDocumentInformation();
+        entries.forEach(info::setCustomMetadataValue);
+        pdf.setDocumentInformation(info);
+    }
+
+    public static void replaceCustomInfo(PDDocument pdf, Map<String, String> entries) {
+        PDDocumentInformation info = pdf.getDocumentInformation();
+        for (String key : readCustomInfo(pdf).keySet()) {
+            if (!entries.containsKey(key)) {
+                info.getCOSObject().removeItem(COSName.getPDFName(key));
+            }
+        }
+        entries.forEach(info::setCustomMetadataValue);
+        pdf.setDocumentInformation(info);
+    }
+
+    public static Map<String, String> agreedCustomInfo(List<Map<String, String>> sources) {
+        Map<String, String> agreed = null;
+        for (Map<String, String> source : sources) {
+            if (source.isEmpty()) {
+                continue;
+            }
+            if (agreed == null) {
+                agreed = new LinkedHashMap<>(source);
+            } else {
+                agreed.entrySet()
+                        .removeIf(entry -> !entry.getValue().equals(source.get(entry.getKey())));
+            }
+        }
+        return agreed == null ? Map.of() : agreed;
+    }
+
+    public static void copyCustomInfo(PDDocument source, PDDocument target) {
+        writeCustomInfo(target, readCustomInfo(source));
     }
 }

@@ -1,15 +1,19 @@
 package stirling.software.common.service;
 
 import java.io.IOException;
+import java.nio.file.FileVisitOption;
+import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
+import java.nio.file.SimpleFileVisitor;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.util.Arrays;
-import java.util.Set;
+import java.util.EnumSet;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 import java.util.function.Predicate;
-import java.util.stream.Stream;
 
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Qualifier;
@@ -46,6 +50,9 @@ public class TempFileCleanupService {
 
     // Maximum recursion depth for directory traversal
     private static final int MAX_RECURSION_DEPTH = 5;
+
+    // JPDFium sweeps its own extraction dirs on native load
+    private static final String JPDFIUM_DIR_PREFIX = "jpdfium-";
 
     // File patterns that identify our temp files
     private static final Predicate<String> IS_OUR_TEMP_FILE =
@@ -113,15 +120,6 @@ public class TempFileCleanupService {
                 }
             }
 
-            // Create LibreOffice temp directory
-            String libreOfficeTempDir = tempFiles.getLibreofficeDir();
-            if (libreOfficeTempDir != null && !libreOfficeTempDir.isEmpty()) {
-                Path loTempDir = Path.of(libreOfficeTempDir);
-                if (!Files.exists(loTempDir)) {
-                    Files.createDirectories(loTempDir);
-                    log.info("Created LibreOffice temp directory: {}", loTempDir);
-                }
-            }
         } catch (IOException e) {
             log.error("Error creating temp directories", e);
         }
@@ -133,19 +131,20 @@ public class TempFileCleanupService {
                     "#{applicationProperties.system.tempFileManagement.cleanupIntervalMinutes}",
             timeUnit = TimeUnit.MINUTES)
     public void scheduledCleanup() {
-        log.info("Running scheduled temporary file cleanup");
+        log.debug("Running scheduled temporary file cleanup");
         long maxAgeMillis = tempFileManager.getMaxAgeMillis();
 
         // Clean up registered temp files (managed by TempFileRegistry)
         int registeredDeletedCount = tempFileManager.cleanupOldTempFiles(maxAgeMillis);
-        log.info("Cleaned up {} registered temporary files", registeredDeletedCount);
 
         // Clean up registered temp directories
         int directoriesDeletedCount = 0;
         for (Path directory : registry.getTempDirectories()) {
             try {
-                if (Files.exists(directory)) {
+                if (Files.exists(directory)
+                        && shouldDeleteRegisteredDirectory(directory, maxAgeMillis)) {
                     GeneralUtils.deleteDirectory(directory);
+                    registry.unregisterDirectory(directory);
                     directoriesDeletedCount++;
                     log.debug("Cleaned up temporary directory: {}", directory);
                 }
@@ -179,18 +178,17 @@ public class TempFileCleanupService {
     private void runStartupCleanup() {
         boolean containerMode = isContainerMode();
 
-        log.info(
-                "Running in {} mode, using {} cleanup strategy",
-                machineType,
-                containerMode ? "aggressive" : "conservative");
+        log.info("Running in {} mode", machineType);
 
         // For startup cleanup, we use a longer timeout for non-container environments
         long maxAgeMillis = containerMode ? 0 : 24 * 60 * 60 * 1000; // 0 or 24 hours
 
         int totalDeletedCount = cleanupUnregisteredFiles(containerMode, false, maxAgeMillis);
-        log.info(
-                "Startup cleanup complete. Deleted {} temporary files/directories",
-                totalDeletedCount);
+        if (totalDeletedCount > 0) {
+            log.info(
+                    "Startup cleanup complete. Deleted {} temporary files/directories",
+                    totalDeletedCount);
+        }
     }
 
     /**
@@ -213,18 +211,9 @@ public class TempFileCleanupService {
                     && tempFiles.getSystemTempDir() != null
                     && !tempFiles.getSystemTempDir().isEmpty()) {
                 Path systemTempPath = getSystemTempPath();
-                dirsToScan =
-                        new Path[] {
-                            systemTempPath,
-                            Path.of(tempFiles.getBaseTmpDir()),
-                            Path.of(tempFiles.getLibreofficeDir())
-                        };
+                dirsToScan = new Path[] {systemTempPath, Path.of(tempFiles.getBaseTmpDir())};
             } else {
-                dirsToScan =
-                        new Path[] {
-                            Path.of(tempFiles.getBaseTmpDir()),
-                            Path.of(tempFiles.getLibreofficeDir())
-                        };
+                dirsToScan = new Path[] {Path.of(tempFiles.getBaseTmpDir())};
             }
 
             // Process each directory
@@ -259,7 +248,7 @@ public class TempFileCleanupService {
                                     int count = dirDeletedCount.get();
                                     totalDeletedCount.addAndGet(count);
                                     if (count > 0) {
-                                        log.info(
+                                        log.debug(
                                                 "Cleaned up {} files/directories in {}",
                                                 count,
                                                 tempDir);
@@ -273,6 +262,21 @@ public class TempFileCleanupService {
         }
 
         return totalDeletedCount.get();
+    }
+
+    private boolean shouldDeleteRegisteredDirectory(Path directory, long maxAgeMillis) {
+        if (maxAgeMillis <= 0) {
+            return true;
+        }
+
+        try {
+            long currentTime = System.currentTimeMillis();
+            long lastModified = Files.getLastModifiedTime(directory).toMillis();
+            return (currentTime - lastModified) > maxAgeMillis;
+        } catch (IOException e) {
+            log.debug("Could not check directory age, skipping cleanup: {}", directory, e);
+            return false;
+        }
     }
 
     /** Get the system temp directory path based on configuration or system property. */
@@ -316,124 +320,102 @@ public class TempFileCleanupService {
             return;
         }
 
-        java.util.List<Path> subdirectories = new java.util.ArrayList<>();
-
-        try (Stream<Path> pathStream = Files.list(directory)) {
-            pathStream.forEach(
-                    path -> {
-                        try {
-                            String fileName = path.getFileName().toString();
-
-                            if (SHOULD_SKIP.test(fileName)) {
-                                return;
-                            }
-
-                            if (Files.isDirectory(path)) {
-                                subdirectories.add(path);
-                                return;
-                            }
-
-                            if (registry.contains(path.toFile())) {
-                                return;
-                            }
-
-                            if (shouldDeleteFile(path, fileName, containerMode, maxAgeMillis)) {
-                                try {
-                                    Files.deleteIfExists(path);
-                                    onDeleteCallback.accept(path);
-                                } catch (IOException e) {
-                                    if (e.getMessage() != null
-                                            && e.getMessage()
-                                                    .contains("being used by another process")) {
-                                        log.debug("File locked, skipping delete: {}", path);
-                                    } else {
-                                        log.warn("Failed to delete temp file: {}", path, e);
-                                    }
-                                }
-                            }
-                        } catch (Exception e) {
-                            log.warn("Error processing path: {}", path, e);
+        long now = System.currentTimeMillis();
+        // walkFileTree hands over attributes from the listing, so each entry costs at most one stat
+        Files.walkFileTree(
+                directory,
+                EnumSet.noneOf(FileVisitOption.class),
+                MAX_RECURSION_DEPTH - depth + 1,
+                new SimpleFileVisitor<>() {
+                    @Override
+                    public FileVisitResult preVisitDirectory(Path dir, BasicFileAttributes attrs) {
+                        if (dir.equals(directory)) {
+                            return FileVisitResult.CONTINUE;
                         }
-                    });
-        }
+                        String name = dir.getFileName().toString();
+                        // JPDFium's lock-aware sweep owns its dirs; unlinking a live .lock hides it
+                        return SHOULD_SKIP.test(name) || name.startsWith(JPDFIUM_DIR_PREFIX)
+                                ? FileVisitResult.SKIP_SUBTREE
+                                : FileVisitResult.CONTINUE;
+                    }
 
-        for (Path subdirectory : subdirectories) {
-            try {
-                cleanupDirectoryStreaming(
-                        subdirectory,
-                        containerMode,
-                        depth + 1,
-                        maxAgeMillis,
-                        isScheduled,
-                        onDeleteCallback);
-            } catch (IOException e) {
-                log.warn("Error processing subdirectory: {}", subdirectory, e);
-            }
-        }
+                    @Override
+                    public FileVisitResult visitFile(Path path, BasicFileAttributes attrs) {
+                        if (!attrs.isRegularFile() && !attrs.isOther()) {
+                            return FileVisitResult.CONTINUE;
+                        }
+                        String fileName = path.getFileName().toString();
+                        if (SHOULD_SKIP.test(fileName)
+                                || !shouldDeleteFile(
+                                        fileName, attrs, containerMode, maxAgeMillis, now)
+                                || registry.contains(path.toFile())) {
+                            return FileVisitResult.CONTINUE;
+                        }
+                        try {
+                            // Listing data can lag a file still being written; confirm live values
+                            BasicFileAttributes live =
+                                    Files.readAttributes(path, BasicFileAttributes.class);
+                            if (!shouldDeleteFile(
+                                    fileName,
+                                    live,
+                                    containerMode,
+                                    maxAgeMillis,
+                                    System.currentTimeMillis())) {
+                                return FileVisitResult.CONTINUE;
+                            }
+                            Files.deleteIfExists(path);
+                            onDeleteCallback.accept(path);
+                        } catch (NoSuchFileException e) {
+                            log.debug("Temp file already gone: {}", path);
+                        } catch (IOException e) {
+                            if (e.getMessage() != null
+                                    && e.getMessage().contains("being used by another process")) {
+                                log.debug("File locked, skipping delete: {}", path);
+                            } else {
+                                log.warn("Failed to delete temp file: {}", path, e);
+                            }
+                        }
+                        return FileVisitResult.CONTINUE;
+                    }
+
+                    @Override
+                    public FileVisitResult visitFileFailed(Path path, IOException e) {
+                        log.debug("Could not read temp path, skipping: {}", path, e);
+                        return FileVisitResult.CONTINUE;
+                    }
+
+                    @Override
+                    public FileVisitResult postVisitDirectory(Path dir, IOException e) {
+                        if (e != null) {
+                            log.warn("Error processing subdirectory: {}", dir, e);
+                        }
+                        return FileVisitResult.CONTINUE;
+                    }
+                });
     }
 
-    /** Determine if a file should be deleted based on its name, age, and other criteria. */
+    /** Decides from the name first, so files that are not ours never need their size or age. */
     private boolean shouldDeleteFile(
-            Path path, String fileName, boolean containerMode, long maxAgeMillis) {
-        // First check if it matches our known temp file patterns
+            String fileName,
+            BasicFileAttributes attrs,
+            boolean containerMode,
+            long maxAgeMillis,
+            long now) {
         boolean isOurTempFile = IS_OUR_TEMP_FILE.test(fileName);
-        boolean isSystemTempFile = IS_SYSTEM_TEMP_FILE.test(fileName);
-
-        // Normal operation - check against temp file patterns
-        boolean shouldDelete = isOurTempFile || (containerMode && isSystemTempFile);
-
-        // Get file info for age checks
-        long lastModified = 0;
-        long currentTime = System.currentTimeMillis();
-        boolean isEmptyFile = false;
-
-        try {
-            lastModified = Files.getLastModifiedTime(path).toMillis();
-            // Special case for zero-byte files - these are often corrupted temp files
-            if (Files.size(path) == 0) {
-                isEmptyFile = true;
-                // For empty files, use a shorter timeout (5 minutes)
-                // Delete empty files older than 5 minutes
-                if ((currentTime - lastModified) > 5 * 60 * 1000) {
-                    shouldDelete = true;
-                }
-            }
-        } catch (IOException e) {
-            log.debug("Could not check file info, skipping: {}", path);
+        boolean isSystemTempFile = !isOurTempFile && IS_SYSTEM_TEMP_FILE.test(fileName);
+        if (!isOurTempFile && !isSystemTempFile) {
+            return false;
         }
 
-        // Check file age against maxAgeMillis only if it's not an empty file that we've already
-        // decided to delete
-        if (!isEmptyFile && shouldDelete && maxAgeMillis > 0) {
-            // In normal mode, check age against maxAgeMillis
-            shouldDelete = (currentTime - lastModified) > maxAgeMillis;
+        long age = now - attrs.lastModifiedTime().toMillis();
+        // Zero-byte temp files are usually abandoned writes; drop them after five minutes
+        if (attrs.size() == 0 && age > 5 * 60 * 1000) {
+            return true;
         }
-
-        return shouldDelete;
-    }
-
-    /** Clean up LibreOffice temporary files. This method is called after LibreOffice operations. */
-    public void cleanupLibreOfficeTempFiles() {
-        // Cleanup known LibreOffice temp directories
-        try {
-            Set<Path> directories = registry.getTempDirectories();
-            for (Path dir : directories) {
-                if (dir.getFileName().toString().contains("libreoffice") && Files.exists(dir)) {
-                    // For directories containing "libreoffice", delete all contents
-                    // but keep the directory itself for future use
-                    cleanupDirectoryStreaming(
-                            dir,
-                            isContainerMode(),
-                            0,
-                            0, // age doesn't matter for LibreOffice cleanup
-                            false,
-                            path -> log.debug("Cleaned up LibreOffice temp file: {}", path));
-                    log.debug("Cleaned up LibreOffice temp directory contents: {}", dir);
-                }
-            }
-        } catch (IOException e) {
-            log.warn("Failed to clean up LibreOffice temp files", e);
+        if (!isOurTempFile && !containerMode) {
+            return false;
         }
+        return maxAgeMillis <= 0 || age > maxAgeMillis;
     }
 
     /**

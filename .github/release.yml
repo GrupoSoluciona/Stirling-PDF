@@ -1,4 +1,8 @@
 changelog:
+  exclude:
+    labels:
+      - ignore-for-release
+
   categories:
     - title: Breaking Changes
       labels:
@@ -6,16 +10,22 @@ changelog:
 
     - title: Bug Fixes
       labels:
+        - Bugfix
         - Bug
 
     - title: Enhancements
       labels:
         - enhancement
+        - Java
+        - Front End
+        - Back End
+        - Tauri
 
     - title: Minor Enhancements
       labels:
-        - Java
-        - Front End
+        - chore
+        - style
+        - refactor
 
     - title: Docker Updates
       labels:

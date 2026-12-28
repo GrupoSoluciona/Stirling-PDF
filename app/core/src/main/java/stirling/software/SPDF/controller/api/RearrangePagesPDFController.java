@@ -2,12 +2,18 @@ package stirling.software.SPDF.controller.api;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Set;
 
+import org.apache.pdfbox.cos.COSDictionary;
 import org.apache.pdfbox.pdmodel.PDDocument;
 import org.apache.pdfbox.pdmodel.PDPage;
+import org.apache.pdfbox.pdmodel.PDPageTree;
+import org.springframework.core.io.Resource;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.ModelAttribute;
@@ -24,9 +30,14 @@ import stirling.software.SPDF.model.api.PDFWithPageNums;
 import stirling.software.SPDF.model.api.general.RearrangePagesRequest;
 import stirling.software.common.annotations.AutoJobPostMapping;
 import stirling.software.common.annotations.api.GeneralApi;
+import stirling.software.common.enumeration.ResourceWeight;
+import stirling.software.common.model.tool.ToolFormat;
+import stirling.software.common.model.tool.ToolIO;
 import stirling.software.common.service.CustomPDFDocumentFactory;
 import stirling.software.common.util.ExceptionUtils;
+import stirling.software.common.util.FormUtils;
 import stirling.software.common.util.GeneralUtils;
+import stirling.software.common.util.TempFileManager;
 import stirling.software.common.util.WebResponseUtils;
 
 @GeneralApi
@@ -34,17 +45,24 @@ import stirling.software.common.util.WebResponseUtils;
 @RequiredArgsConstructor
 public class RearrangePagesPDFController {
 
-    private final CustomPDFDocumentFactory pdfDocumentFactory;
+    // The new page order is built in full before any page is copied
+    private static final int MAX_OUTPUT_PAGES = 100_000;
 
-    @AutoJobPostMapping(consumes = MediaType.MULTIPART_FORM_DATA_VALUE, value = "/remove-pages")
+    private final CustomPDFDocumentFactory pdfDocumentFactory;
+    private final TempFileManager tempFileManager;
+
+    @AutoJobPostMapping(
+            consumes = MediaType.MULTIPART_FORM_DATA_VALUE,
+            value = "/remove-pages",
+            resourceWeight = ResourceWeight.SMALL_WEIGHT)
     @StandardPdfResponse
+    @ToolIO(produces = ToolFormat.PDF)
     @Operation(
             summary = "Remove pages from a PDF file",
             description =
                     "This endpoint removes specified pages from a given PDF file. Users can provide"
-                            + " a comma-separated list of page numbers or ranges to delete. Input:PDF"
-                            + " Output:PDF Type:SISO")
-    public ResponseEntity<byte[]> deletePages(@ModelAttribute PDFWithPageNums request)
+                            + " a comma-separated list of page numbers or ranges to delete.")
+    public ResponseEntity<Resource> deletePages(@ModelAttribute PDFWithPageNums request)
             throws IOException {
 
         MultipartFile pdfFile = request.getFileInput();
@@ -52,11 +70,19 @@ public class RearrangePagesPDFController {
 
         try (PDDocument document = pdfDocumentFactory.load(pdfFile)) {
 
+            GeneralUtils.requireValidPageSelection(pagesToDelete, document.getNumberOfPages());
             // Split the page order string into an array of page numbers or range of numbers
             String[] pageOrderArr = pagesToDelete.split(",");
 
             List<Integer> pagesToRemove =
                     GeneralUtils.parsePageList(pageOrderArr, document.getNumberOfPages(), false);
+            // pageNumbers defaults to "all", which here would delete the whole document.
+            if (new HashSet<>(pagesToRemove).size() >= document.getNumberOfPages()) {
+                throw ExceptionUtils.createIllegalArgumentException(
+                        "error.invalidArgument",
+                        "Invalid argument: {0}",
+                        "pageNumbers must list the pages to remove and leave at least one page");
+            }
 
             Collections.sort(pagesToRemove);
 
@@ -64,10 +90,11 @@ public class RearrangePagesPDFController {
                 int pageIndex = pagesToRemove.get(i);
                 document.removePage(pageIndex);
             }
+            FormUtils.pruneOrphanedFormFields(document);
             return WebResponseUtils.pdfDocToWebResponse(
                     document,
-                    GeneralUtils.generateFilename(
-                            pdfFile.getOriginalFilename(), "_removed_pages.pdf"));
+                    GeneralUtils.generateFilename(pdfFile.getOriginalFilename(), ".pdf"),
+                    tempFileManager);
         }
     }
 
@@ -124,6 +151,7 @@ public class RearrangePagesPDFController {
             newPageOrder.add(i);
             newPageOrder.add(totalPages - i - 1);
         }
+        if (totalPages % 2 == 1) newPageOrder.add(totalPages / 2);
         return newPageOrder;
     }
 
@@ -150,26 +178,18 @@ public class RearrangePagesPDFController {
         return newPageOrder;
     }
 
-    /**
-     * Rearrange pages in a PDF file by merging odd and even pages. The first half of the pages will
-     * be the odd pages, and the second half will be the even pages as input. <br>
-     * This method is visible for testing purposes only.
-     *
-     * @param totalPages Total number of pages in the PDF file.
-     * @return List of page numbers in the new order. The first page is 0.
-     */
-    List<Integer> oddEvenMerge(int totalPages) {
-        List<Integer> newPageOrderZeroBased = new ArrayList<>();
-        int numberOfOddPages = (totalPages + 1) / 2;
-
-        for (int oneBasedIndex = 1; oneBasedIndex < (numberOfOddPages + 1); oneBasedIndex++) {
-            newPageOrderZeroBased.add((oneBasedIndex - 1));
-            if (numberOfOddPages + oneBasedIndex <= totalPages) {
-                newPageOrderZeroBased.add((numberOfOddPages + oneBasedIndex - 1));
+    private List<Integer> oddEvenMerge(int totalPages) {
+        // Inverse of oddEvenSplit: interleave the second half of the document
+        // back between the first half (0, half, 1, half+1, ...).
+        List<Integer> newPageOrder = new ArrayList<>();
+        int half = (totalPages + 1) / 2;
+        for (int i = 0; i < half; i++) {
+            newPageOrder.add(i);
+            if (i + half < totalPages) {
+                newPageOrder.add(i + half);
             }
         }
-
-        return newPageOrderZeroBased;
+        return newPageOrder;
     }
 
     private List<Integer> duplicate(int totalPages, String pageOrder) {
@@ -191,6 +211,20 @@ public class RearrangePagesPDFController {
         if (duplicateCount < 1) {
             duplicateCount = 2; // Default to 2 if invalid input
         }
+        int maxDuplicateCount = Math.max(100, totalPages * 3);
+        if (duplicateCount > maxDuplicateCount) {
+            throw ExceptionUtils.createIllegalArgumentException(
+                    "error.invalidFormat",
+                    "Invalid {0} format: {1}",
+                    "duplicateCount",
+                    "must not exceed " + maxDuplicateCount);
+        }
+        if ((long) totalPages * duplicateCount > MAX_OUTPUT_PAGES) {
+            throw ExceptionUtils.createIllegalArgumentException(
+                    "error.invalidArgument",
+                    "Invalid argument: {0}",
+                    "duplicating would produce more than " + MAX_OUTPUT_PAGES + " pages");
+        }
 
         // For each page in the document
         for (int pageNum = 0; pageNum < totalPages; pageNum++) {
@@ -204,42 +238,53 @@ public class RearrangePagesPDFController {
     }
 
     private List<Integer> processSortTypes(String sortTypes, int totalPages, String pageOrder) {
+        SortTypes mode;
         try {
-            SortTypes mode = SortTypes.valueOf(sortTypes.toUpperCase(Locale.ROOT));
-            return switch (mode) {
-                case REVERSE_ORDER -> reverseOrder(totalPages);
-                case DUPLEX_SORT -> duplexSort(totalPages);
-                case BOOKLET_SORT -> bookletSort(totalPages);
-                case SIDE_STITCH_BOOKLET_SORT -> sideStitchBooklet(totalPages);
-                case ODD_EVEN_SPLIT -> oddEvenSplit(totalPages);
-                case ODD_EVEN_MERGE -> oddEvenMerge(totalPages);
-                case REMOVE_FIRST -> removeFirst(totalPages);
-                case REMOVE_LAST -> removeLast(totalPages);
-                case REMOVE_FIRST_AND_LAST -> removeFirstAndLast(totalPages);
-                case DUPLICATE -> duplicate(totalPages, pageOrder);
-                default ->
-                        throw ExceptionUtils.createIllegalArgumentException(
-                                "error.invalidFormat",
-                                "Invalid {0} format: {1}",
-                                "custom mode",
-                                "unsupported");
-            };
+            mode = SortTypes.valueOf(sortTypes.toUpperCase(Locale.ROOT));
         } catch (IllegalArgumentException e) {
-            log.error("Unsupported custom mode", e);
-            return null;
+            throw ExceptionUtils.createIllegalArgumentException(
+                    "error.invalidArgument",
+                    "Invalid argument: {0}",
+                    "customMode must be one of " + Arrays.toString(SortTypes.values()));
         }
+        return switch (mode) {
+            case REVERSE_ORDER -> reverseOrder(totalPages);
+            case DUPLEX_SORT -> duplexSort(totalPages);
+            case BOOKLET_SORT -> bookletSort(totalPages);
+            case SIDE_STITCH_BOOKLET_SORT -> sideStitchBooklet(totalPages);
+            case ODD_EVEN_SPLIT -> oddEvenSplit(totalPages);
+            case ODD_EVEN_MERGE -> oddEvenMerge(totalPages);
+            case REMOVE_FIRST -> removeFirst(totalPages);
+            case REMOVE_LAST -> removeLast(totalPages);
+            case REMOVE_FIRST_AND_LAST -> removeFirstAndLast(totalPages);
+            case DUPLICATE -> duplicate(totalPages, pageOrder);
+            default ->
+                    throw ExceptionUtils.createIllegalArgumentException(
+                            "error.invalidFormat",
+                            "Invalid {0} format: {1}",
+                            "custom mode",
+                            "unsupported");
+        };
     }
 
-    @AutoJobPostMapping(consumes = MediaType.MULTIPART_FORM_DATA_VALUE, value = "/rearrange-pages")
+    @AutoJobPostMapping(
+            consumes = MediaType.MULTIPART_FORM_DATA_VALUE,
+            value = "/rearrange-pages",
+            resourceWeight = ResourceWeight.SMALL_WEIGHT)
     @StandardPdfResponse
+    @ToolIO(produces = ToolFormat.PDF)
     @Operation(
-            summary = "Rearrange pages in a PDF file",
+            summary =
+                    "Extract, reorder or duplicate pages: pageNumbers = pages to keep in order"
+                            + " ('3-7' extracts 3-7), or customMode",
             description =
-                    "This endpoint rearranges pages in a given PDF file based on the specified page"
-                            + " order or custom mode. Users can provide a page order as a"
-                            + " comma-separated list of page numbers or page ranges, or a custom mode."
-                            + " Input:PDF Output:PDF")
-    public ResponseEntity<byte[]> rearrangePages(@ModelAttribute RearrangePagesRequest request)
+                    "Builds the output from pageNumbers, in the order given: '3-7' keeps only pages"
+                            + " 3 to 7, '3,1,2' keeps pages 3, 1 and 2 in that order, and pages not"
+                            + " listed are dropped (a page listed twice is kept once). Or set"
+                            + " customMode to a preset such as REVERSE_ORDER, DUPLEX_SORT or"
+                            + " REMOVE_FIRST; with DUPLICATE, pageNumbers is how many copies of"
+                            + " each page to make.")
+    public ResponseEntity<Resource> rearrangePages(@ModelAttribute RearrangePagesRequest request)
             throws IOException {
         MultipartFile pdfFile = request.getFileInput();
         String pageOrder = request.getPageNumbers();
@@ -257,30 +302,46 @@ public class RearrangePagesPDFController {
                         && !"custom".equals(sortType.toLowerCase(Locale.ROOT))) {
                     newPageOrder = processSortTypes(sortType, totalPages, pageOrder);
                 } else {
+                    GeneralUtils.requireValidPageSelection(pageOrder, totalPages);
                     newPageOrder = GeneralUtils.parsePageList(pageOrderArr, totalPages, false);
                 }
-                log.info("newPageOrder = {}", newPageOrder);
-                log.info("totalPages = {}", totalPages);
-                // Create a new list to hold the pages in the new order
-                List<PDPage> newPages = new ArrayList<>();
-                for (int i = 0; i < newPageOrder.size(); i++) {
-                    newPages.add(document.getPage(newPageOrder.get(i)));
-                }
+                log.debug(
+                        "Rearranging {} pages into {} output pages",
+                        totalPages,
+                        newPageOrder.size());
 
-                // Create a new document based on the original one
-                try (PDDocument rearrangedDocument =
-                        pdfDocumentFactory.createNewDocumentBasedOnOldDocument(document)) {
-
-                    // Add the pages in the new order
-                    for (PDPage page : newPages) {
-                        rearrangedDocument.addPage(page);
+                // Snapshot desired pages before mutating the tree; clone repeats (e.g. DUPLICATE)
+                // so each slot is a distinct node, not one PDPage under multiple /Kids.
+                List<PDPage> newPages = new ArrayList<>(newPageOrder.size());
+                Set<Integer> seenIndices = new HashSet<>();
+                for (Integer idx : newPageOrder) {
+                    PDPage page = document.getPage(idx);
+                    if (!seenIndices.add(idx)) {
+                        // Duplicate index: distinct page node sharing content/resources.
+                        COSDictionary clonedDict = new COSDictionary();
+                        clonedDict.addAll(page.getCOSObject());
+                        page = new PDPage(clonedDict);
                     }
-
-                    return WebResponseUtils.pdfDocToWebResponse(
-                            rearrangedDocument,
-                            GeneralUtils.generateFilename(
-                                    pdfFile.getOriginalFilename(), "_rearranged.pdf"));
+                    newPages.add(page);
                 }
+
+                // Rearrange in-place on the source document rather than copying pages into a
+                // freshly-created PDDocument. Copying pages across documents triggers a PDFBox
+                // 3.0.7 compressed-save regression (PDFBOX-6203, fixed for 3.0.8) where shared
+                // resource objects (fonts, etc.) imported from the source can be silently
+                // dropped from the output, producing pages with "font not found" errors.
+                PDPageTree pages = document.getPages();
+                for (int i = totalPages - 1; i >= 0; i--) {
+                    pages.remove(i);
+                }
+                for (PDPage page : newPages) {
+                    pages.add(page);
+                }
+
+                return WebResponseUtils.pdfDocToWebResponse(
+                        document,
+                        GeneralUtils.generateFilename(pdfFile.getOriginalFilename(), ".pdf"),
+                        tempFileManager);
             }
         } catch (IOException e) {
             ExceptionUtils.logException("document rearrangement", e);

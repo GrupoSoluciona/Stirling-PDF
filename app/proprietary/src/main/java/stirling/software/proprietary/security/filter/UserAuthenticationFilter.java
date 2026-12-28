@@ -6,8 +6,10 @@ import java.io.IOException;
 import java.util.List;
 import java.util.Optional;
 
+import org.slf4j.MDC;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.context.annotation.Lazy;
+import org.springframework.context.annotation.Profile;
 import org.springframework.http.HttpStatus;
 import org.springframework.security.core.Authentication;
 import org.springframework.security.core.AuthenticationException;
@@ -32,25 +34,34 @@ import stirling.software.common.util.RequestUriUtils;
 import stirling.software.proprietary.security.model.ApiKeyAuthenticationToken;
 import stirling.software.proprietary.security.model.User;
 import stirling.software.proprietary.security.saml2.CustomSaml2AuthenticatedPrincipal;
+import stirling.software.proprietary.security.service.ApiKeyAuthenticationService;
+import stirling.software.proprietary.security.service.ApiKeyAuthenticationService.ApiKeyAuthentication;
 import stirling.software.proprietary.security.service.UserService;
 import stirling.software.proprietary.security.session.SessionPersistentRegistry;
 
 @Slf4j
 @Component
+@Profile("!saas")
 public class UserAuthenticationFilter extends OncePerRequestFilter {
+
+    /** MDC key carrying the resolved key's label into audit events for the processor feed. */
+    public static final String API_KEY_LABEL_MDC = ApiKeyAuthenticationService.AUDIT_LABEL_MDC_KEY;
 
     private final ApplicationProperties.Security securityProp;
     private final UserService userService;
+    private final ApiKeyAuthenticationService apiKeyAuthenticationService;
     private final SessionPersistentRegistry sessionPersistentRegistry;
     private final boolean loginEnabledValue;
 
     public UserAuthenticationFilter(
             @Lazy ApplicationProperties.Security securityProp,
             @Lazy UserService userService,
+            ApiKeyAuthenticationService apiKeyAuthenticationService,
             SessionPersistentRegistry sessionPersistentRegistry,
             @Qualifier("loginEnabled") boolean loginEnabledValue) {
         this.securityProp = securityProp;
         this.userService = userService;
+        this.apiKeyAuthenticationService = apiKeyAuthenticationService;
         this.sessionPersistentRegistry = sessionPersistentRegistry;
         this.loginEnabledValue = loginEnabledValue;
     }
@@ -59,6 +70,14 @@ public class UserAuthenticationFilter extends OncePerRequestFilter {
     protected void doFilterInternal(
             HttpServletRequest request, HttpServletResponse response, FilterChain filterChain)
             throws ServletException, IOException {
+
+        // Start each request clean so a pooled thread can't inherit a prior request's key label -
+        // but keep a label an upstream filter (JwtAuthenticationFilter) already set for a request
+        // it API-key-authenticated, otherwise per-key attribution is lost on the JWT path.
+        if (!(SecurityContextHolder.getContext().getAuthentication()
+                instanceof ApiKeyAuthenticationToken)) {
+            MDC.remove(API_KEY_LABEL_MDC);
+        }
 
         if (!loginEnabledValue) {
             // If login is not enabled, just pass all requests without authentication
@@ -87,18 +106,23 @@ public class UserAuthenticationFilter extends OncePerRequestFilter {
             String apiKey = request.getHeader("X-API-KEY");
             if (apiKey != null && !apiKey.trim().isEmpty()) {
                 try {
-                    // Use API key to authenticate. This requires you to have an authentication
-                    // provider for API keys.
-                    Optional<User> user = userService.getUserByApiKey(apiKey);
-                    if (user.isEmpty()) {
+                    // Resolves the multi-key table then the legacy key, records usage, and yields a
+                    // per-key label for the processor's document-source attribution.
+                    Optional<ApiKeyAuthentication> resolved =
+                            apiKeyAuthenticationService.authenticate(apiKey);
+                    if (resolved.isEmpty()) {
                         response.setStatus(HttpStatus.UNAUTHORIZED.value());
                         response.getWriter().write("Invalid API Key.");
                         return;
                     }
+                    User user = resolved.get().user();
                     authentication =
                             new ApiKeyAuthenticationToken(
-                                    user.get(), apiKey, user.get().getAuthorities());
+                                    user, apiKey, resolved.get().authorities());
                     SecurityContextHolder.getContext().setAuthentication(authentication);
+                    if (resolved.get().auditLabel() != null) {
+                        MDC.put(API_KEY_LABEL_MDC, resolved.get().auditLabel());
+                    }
                 } catch (AuthenticationException e) {
                     // If API key authentication fails, deny the request
                     response.setStatus(HttpStatus.UNAUTHORIZED.value());
@@ -162,15 +186,14 @@ public class UserAuthenticationFilter extends OncePerRequestFilter {
                 loginMethod = UserLoginType.STRINGUSER;
             }
 
-            // Retrieve all active sessions for the user
-            List<SessionInformation> sessionsInformations =
-                    sessionPersistentRegistry.getAllSessions(principal, false);
-
             // Check if the user exists, is disabled, or needs session invalidation
             if (username != null) {
                 log.debug("Validating user: {}", username);
-                boolean isUserExists = userService.usernameExistsIgnoreCase(username);
-                boolean isUserDisabled = userService.isUserDisabled(username);
+                // One read for both answers: the two helpers each loaded the same row, with its
+                // EAGER authorities and team, on every request.
+                Optional<User> existingUser = userService.findByUsernameIgnoreCase(username);
+                boolean isUserExists = existingUser.isPresent();
+                boolean isUserDisabled = existingUser.map(user -> !user.isEnabled()).orElse(false);
 
                 boolean notSsoLogin =
                         !UserLoginType.OAUTH2USER.equals(loginMethod)
@@ -198,6 +221,9 @@ public class UserAuthenticationFilter extends OncePerRequestFilter {
                 if (!isUserExists || isUserDisabled) {
                     log.info(
                             "Invalidating session for disabled or non-existent user: {}", username);
+                    // Only this branch reads the sessions, so the query stays off the happy path.
+                    List<SessionInformation> sessionsInformations =
+                            sessionPersistentRegistry.getAllSessions(principal, false);
                     for (SessionInformation sessionsInformation : sessionsInformations) {
                         sessionsInformation.expireNow();
                         sessionPersistentRegistry.expireSession(sessionsInformation.getSessionId());
@@ -234,6 +260,12 @@ public class UserAuthenticationFilter extends OncePerRequestFilter {
                                     }
                                     """);
                     return;
+                }
+
+                // Sign-in is a stateless JWT, so this is where a user is seen. API-key calls are
+                // automation with their own per-key last-used, not a person being active.
+                if (!(authentication instanceof ApiKeyAuthenticationToken)) {
+                    existingUser.ifPresent(sessionPersistentRegistry::recordActivity);
                 }
             }
         }
@@ -274,19 +306,31 @@ public class UserAuthenticationFilter extends OncePerRequestFilter {
             }
         }
 
-        // For API routes, only skip filter for these public endpoints
+        // For API routes, only skip filter for these public endpoints. MCP OAuth endpoints are
+        // listed here because the anonymous-user check above would 401 them first.
         String[] publicApiPatterns = {
-            contextPath + "/api/v1/info/status",
-            contextPath + "/api/v1/auth/login",
-            contextPath + "/api/v1/auth/refresh",
-            contextPath + "/api/v1/auth/me",
-            contextPath + "/api/v1/invite/validate",
-            contextPath + "/api/v1/invite/accept",
-            contextPath + "/api/v1/ui-data/footer-info"
+            "/api/v1/info/status",
+            "/api/v1/auth/login",
+            "/api/v1/auth/refresh",
+            "/api/v1/invite/validate",
+            "/api/v1/invite/accept",
+            "/api/v1/ui-data/footer-info",
+            "/api/v1/mcp/oauth/register",
+            "/api/v1/mcp/oauth/token",
+            "/api/v1/mcp/uploads/",
+            "/.well-known/oauth-authorization-server",
+            "/.well-known/openid-configuration",
+            "/.well-known/jwks.json"
         };
 
+        String normalizedUri;
+        try {
+            normalizedUri = RequestUriUtils.normalizeUri(contextPath, uri);
+        } catch (IllegalArgumentException e) {
+            return false;
+        }
         for (String pattern : publicApiPatterns) {
-            if (uri.startsWith(pattern)) {
+            if (normalizedUri.startsWith(pattern)) {
                 return true;
             }
         }
