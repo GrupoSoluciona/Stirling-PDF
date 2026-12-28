@@ -6967,15 +6967,15 @@ title = "Compatibilidad con lectores de PDF antiguos"
 [ocr.tooltip.advanced.header]
 title = "Procesamiento Avanzado de OCR"
 
+[ocr.tooltip.advanced.invalidateSignatures]
+text = "Permite el procesamiento OCR de PDFs firmados digitalmente. Las firmas digitales quedarán invalidadas después del procesamiento."
+title = "Forzar archivos firmados"
+
 [ocr.tooltip.advanced.scanNoise]
 bullet1 = "Solo antes de OCR limpia la copia usada para leer el texto. Las páginas de la salida no cambian."
 bullet2 = "Antes de OCR y en la salida también coloca las páginas limpiadas en la salida. Esto puede eliminar ocasionalmente marcas tenues que querías conservar."
 text = "Elimina motas, bordes oscuros y otros artefactos de escaneo para que el texto se reconozca con mayor precisión."
 title = "Eliminar ruido de escaneo"
-
-[ocr.tooltip.advanced.invalidateSignatures]
-text = "Permite el procesamiento OCR de PDFs firmados digitalmente. Las firmas digitales quedarán invalidadas después del procesamiento."
-title = "Forzar archivos firmados"
 
 [ocr.tooltip.advanced.sidecar]
 text = "Genera un archivo .txt separado junto al PDF que contiene todo el contenido de texto extraído para facilitar el acceso y el procesamiento."
