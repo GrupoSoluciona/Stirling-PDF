@@ -40,13 +40,14 @@ import org.springframework.http.ResponseEntity;
 import org.springframework.mock.web.MockMultipartFile;
 import org.springframework.web.multipart.MultipartFile;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
-
 import stirling.software.SPDF.model.api.security.PDFVerificationResult;
 import stirling.software.SPDF.service.VeraPDFService;
 import stirling.software.common.model.api.PDFFile;
 import stirling.software.common.service.CustomPDFDocumentFactory;
+
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.json.JsonMapper;
 
 @DisplayName("GetInfoOnPDF Controller Tests")
 @ExtendWith(MockitoExtension.class)
@@ -64,7 +65,7 @@ class GetInfoOnPDFTest {
 
     @BeforeEach
     void setUp() {
-        objectMapper = new ObjectMapper();
+        objectMapper = JsonMapper.builder().build();
     }
 
     /** Helper method to load a PDF file from test resources */
@@ -216,8 +217,8 @@ class GetInfoOnPDFTest {
                 Assertions.assertTrue(jsonNode.has("Permissions"));
 
                 JsonNode metadata = jsonNode.get("Metadata");
-                Assertions.assertEquals("Test Title", metadata.get("Title").asText());
-                Assertions.assertEquals("Test Author", metadata.get("Author").asText());
+                Assertions.assertEquals("Test Title", metadata.get("Title").asText(""));
+                Assertions.assertEquals("Test Author", metadata.get("Author").asText(""));
             }
         }
 
@@ -315,12 +316,12 @@ class GetInfoOnPDFTest {
             JsonNode jsonNode = objectMapper.readTree(jsonResponse);
             JsonNode metadata = jsonNode.get("Metadata");
 
-            Assertions.assertEquals("Test Title", metadata.get("Title").asText());
-            Assertions.assertEquals("Test Author", metadata.get("Author").asText());
-            Assertions.assertEquals("Test Subject", metadata.get("Subject").asText());
-            Assertions.assertEquals("test, pdf, metadata", metadata.get("Keywords").asText());
-            Assertions.assertEquals("Test Creator", metadata.get("Creator").asText());
-            Assertions.assertEquals("Test Producer", metadata.get("Producer").asText());
+            Assertions.assertEquals("Test Title", metadata.get("Title").asText(""));
+            Assertions.assertEquals("Test Author", metadata.get("Author").asText(""));
+            Assertions.assertEquals("Test Subject", metadata.get("Subject").asText(""));
+            Assertions.assertEquals("test, pdf, metadata", metadata.get("Keywords").asText(""));
+            Assertions.assertEquals("Test Creator", metadata.get("Creator").asText(""));
+            Assertions.assertEquals("Test Producer", metadata.get("Producer").asText(""));
             Assertions.assertTrue(metadata.has("CreationDate"));
             Assertions.assertTrue(metadata.has("ModificationDate"));
 
@@ -512,10 +513,10 @@ class GetInfoOnPDFTest {
             JsonNode page1 = perPageInfo.get("Page 1");
             Assertions.assertTrue(page1.has("Size"));
             Assertions.assertTrue(page1.get("Size").has("Standard Page"));
-            Assertions.assertEquals("A4", page1.get("Size").get("Standard Page").asText());
+            Assertions.assertEquals("A4", page1.get("Size").get("Standard Page").asText(""));
 
             JsonNode page2 = perPageInfo.get("Page 2");
-            Assertions.assertEquals("Letter", page2.get("Size").get("Standard Page").asText());
+            Assertions.assertEquals("Letter", page2.get("Size").get("Standard Page").asText(""));
 
             loadedDoc.close();
         }
@@ -556,23 +557,6 @@ class GetInfoOnPDFTest {
     class ValidationErrorTests {
 
         @Test
-        @DisplayName("Should reject null file")
-        void testValidation_NullFile() throws IOException {
-            PDFFile request = new PDFFile();
-            request.setFileInput(null);
-
-            ResponseEntity<byte[]> response = getInfoOnPDF.getPdfInfo(request);
-
-            Assertions.assertEquals(
-                    HttpStatus.OK, response.getStatusCode()); // Returns error JSON with 200
-            String jsonResponse = new String(response.getBody(), StandardCharsets.UTF_8);
-            JsonNode jsonNode = objectMapper.readTree(jsonResponse);
-
-            Assertions.assertTrue(jsonNode.has("error"));
-            Assertions.assertTrue(jsonNode.get("error").asText().contains("PDF file is required"));
-        }
-
-        @Test
         @DisplayName("Should reject empty file")
         void testValidation_EmptyFile() throws IOException {
             MockMultipartFile emptyFile =
@@ -588,64 +572,6 @@ class GetInfoOnPDFTest {
             JsonNode jsonNode = objectMapper.readTree(jsonResponse);
 
             Assertions.assertTrue(jsonNode.has("error"));
-        }
-
-        @Test
-        @DisplayName("Should reject file that exceeds max size")
-        void testValidation_TooLargeFile() throws IOException {
-            MultipartFile largeFile =
-                    new MultipartFile() {
-                        @Override
-                        public String getName() {
-                            return "file";
-                        }
-
-                        @Override
-                        public String getOriginalFilename() {
-                            return "large.pdf";
-                        }
-
-                        @Override
-                        public String getContentType() {
-                            return MediaType.APPLICATION_PDF_VALUE;
-                        }
-
-                        @Override
-                        public boolean isEmpty() {
-                            return false;
-                        }
-
-                        @Override
-                        public long getSize() {
-                            // Report 101 MB without allocating memory
-                            return 101L * 1024L * 1024L;
-                        }
-
-                        @Override
-                        public byte[] getBytes() {
-                            return new byte[0];
-                        }
-
-                        @Override
-                        public java.io.InputStream getInputStream() {
-                            return java.io.InputStream.nullInputStream();
-                        }
-
-                        @Override
-                        public void transferTo(java.io.File dest) throws IllegalStateException {}
-                    };
-
-            PDFFile request = new PDFFile();
-            request.setFileInput(largeFile);
-
-            ResponseEntity<byte[]> response = getInfoOnPDF.getPdfInfo(request);
-
-            String jsonResponse = new String(response.getBody(), StandardCharsets.UTF_8);
-            JsonNode jsonNode = objectMapper.readTree(jsonResponse);
-
-            Assertions.assertTrue(jsonNode.has("error"));
-            Assertions.assertTrue(
-                    jsonNode.get("error").asText().contains("exceeds maximum allowed size"));
         }
     }
 

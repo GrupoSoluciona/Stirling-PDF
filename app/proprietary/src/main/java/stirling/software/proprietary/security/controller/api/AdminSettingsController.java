@@ -8,6 +8,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -27,9 +28,6 @@ import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.util.HtmlUtils;
 
-import com.fasterxml.jackson.core.type.TypeReference;
-import com.fasterxml.jackson.databind.ObjectMapper;
-
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.responses.ApiResponse;
 import io.swagger.v3.oas.annotations.responses.ApiResponses;
@@ -45,19 +43,28 @@ import stirling.software.common.util.AppArgsCapture;
 import stirling.software.common.util.GeneralUtils;
 import stirling.software.common.util.JarPathUtil;
 import stirling.software.common.util.RegexPatternUtils;
+import stirling.software.proprietary.mcp.security.McpIdpPreflightService;
 import stirling.software.proprietary.security.model.api.admin.SettingValueResponse;
 import stirling.software.proprietary.security.model.api.admin.UpdateSettingValueRequest;
 import stirling.software.proprietary.security.model.api.admin.UpdateSettingsRequest;
+import stirling.software.proprietary.security.service.IssuerDiscoveryProbe;
+import stirling.software.proprietary.service.AiEngineConfigSync;
+
+import tools.jackson.core.type.TypeReference;
+import tools.jackson.databind.ObjectMapper;
 
 @AdminApi
 @RequiredArgsConstructor
-@PreAuthorize("hasRole('ROLE_ADMIN')")
+@PreAuthorize("hasRole('ADMIN')")
 @Slf4j
 public class AdminSettingsController {
 
     private final ApplicationProperties applicationProperties;
     private final ObjectMapper objectMapper;
     private final ApplicationContext applicationContext;
+    private final AiEngineConfigSync aiEngineConfigSync;
+    private final McpIdpPreflightService mcpPreflightService;
+    private final IssuerDiscoveryProbe issuerDiscoveryProbe;
 
     // Track settings that have been modified but not yet applied (require restart)
     private static final ConcurrentHashMap<String, Object> pendingChanges =
@@ -172,7 +179,27 @@ public class AdminSettingsController {
                         .body(Map.of("error", "No settings provided to update"));
             }
 
-            int updatedCount = 0;
+            // Mutable copy so we can drop masked "********" values: a UI round-trip must not
+            // overwrite a real secret (e.g. an API key) with the placeholder from the GET.
+            settings = new LinkedHashMap<>(settings);
+            settings.entrySet()
+                    .removeIf(
+                            e -> {
+                                if (!"********".equals(e.getValue())) {
+                                    return false;
+                                }
+                                String key = e.getKey();
+                                String leaf =
+                                        key.contains(".")
+                                                ? key.substring(key.lastIndexOf('.') + 1)
+                                                : key;
+                                return isSensitiveFieldWithPath(leaf, key);
+                            });
+            if (settings.isEmpty()) {
+                return ResponseEntity.ok(Map.of("message", "No changed settings to update."));
+            }
+
+            // Validate all settings first before applying any changes
             for (Map.Entry<String, Object> entry : settings.entrySet()) {
                 String key = entry.getKey();
                 Object value = entry.getValue();
@@ -188,19 +215,29 @@ public class AdminSettingsController {
 
                 // Validate pipeline path settings
                 String validationError = validatePipelinePathSetting(key, value);
+                if (validationError == null) {
+                    validationError = validateAiEngineNumericSetting(key, value);
+                }
                 if (validationError != null) {
                     return ResponseEntity.badRequest()
                             .body(Map.of("error", HtmlUtils.htmlEscape(validationError)));
                 }
-
-                log.info("Admin updating setting: {} = {}", key, value);
-                GeneralUtils.saveKeyToSettings(key, value);
-
-                // Track this as a pending change
-                pendingChanges.put(key, value);
-
-                updatedCount++;
             }
+
+            // Apply all updates in a single transaction (load once, update all, save once)
+            // This ensures nested settings like oauth2.client.* don't lose sibling values
+            GeneralUtils.updateSettingsTransactional(settings);
+
+            // Track all as pending changes
+            for (Map.Entry<String, Object> entry : settings.entrySet()) {
+                String key = entry.getKey();
+                Object value = entry.getValue();
+                log.info("Admin updating setting: {} = {}", key, logSafeValue(key, value));
+                applyLiveOrMarkPending(key, value);
+            }
+
+            // Push changed AI settings live so model/RAG/limit changes skip the restart.
+            maybePushAiEngineLive(settings);
 
             return ResponseEntity.ok(
                     Map.of(
@@ -208,7 +245,7 @@ public class AdminSettingsController {
                             String.format(
                                     "Successfully updated %d setting(s). Changes will take effect on"
                                             + " application restart.",
-                                    updatedCount)));
+                                    settings.size())));
 
         } catch (IOException e) {
             log.error("Failed to save settings to file: {}", e.getMessage(), e);
@@ -267,6 +304,9 @@ public class AdminSettingsController {
                     sectionMap.put("_pending", sectionPending);
                 }
             }
+
+            // Mask sensitive fields before returning to frontend
+            sectionMap = maskSensitiveFields(sectionMap);
 
             log.debug(
                     "Admin requested settings section: {} (includePending={})",
@@ -328,12 +368,11 @@ public class AdminSettingsController {
                 }
             }
 
-            int updatedCount = 0;
-            for (Map.Entry<String, Object> entry : sectionData.entrySet()) {
-                String propertyKey = entry.getKey();
-                String fullKey = sectionName + "." + propertyKey;
-                Object value = entry.getValue();
+            Map<String, Object> flattened = new LinkedHashMap<>();
+            flattenSectionData(sectionName, sectionData, flattened, 1);
 
+            // Validate every key before writing, so an invalid one cannot half-update the file.
+            for (String fullKey : flattened.keySet()) {
                 if (!isValidSettingKey(fullKey)) {
                     return ResponseEntity.badRequest()
                             .body(
@@ -342,15 +381,22 @@ public class AdminSettingsController {
                                             "Invalid setting key format: "
                                                     + HtmlUtils.htmlEscape(fullKey)));
                 }
-
-                log.info("Admin updating section setting: {} = {}", fullKey, value);
-                GeneralUtils.saveKeyToSettings(fullKey, value);
-
-                // Track this as a pending change
-                pendingChanges.put(fullKey, value);
-
-                updatedCount++;
             }
+
+            // Load once, apply all, save once instead of one full rewrite per leaf key.
+            GeneralUtils.updateSettingsTransactional(flattened);
+
+            for (Map.Entry<String, Object> entry : flattened.entrySet()) {
+                String fullKey = entry.getKey();
+                Object value = entry.getValue();
+                log.info(
+                        "Admin updating section setting: {} = {}",
+                        fullKey,
+                        logSafeValue(fullKey, value));
+                applyLiveOrMarkPending(fullKey, value);
+            }
+
+            int updatedCount = flattened.size();
 
             String escapedSectionName = HtmlUtils.htmlEscape(sectionName);
             return ResponseEntity.ok(
@@ -404,6 +450,13 @@ public class AdminSettingsController {
                 return ResponseEntity.badRequest()
                         .body("Setting key not found: " + HtmlUtils.htmlEscape(key));
             }
+
+            // Mask sensitive values before returning
+            String keyName = key.contains(".") ? key.substring(key.lastIndexOf(".") + 1) : key;
+            if (isSensitiveFieldWithPath(keyName, key)) {
+                value = createMaskedValue(value);
+            }
+
             log.debug("Admin requested setting: {}", key);
             return ResponseEntity.ok(new SettingValueResponse(key, value));
         } catch (IllegalArgumentException e) {
@@ -441,11 +494,24 @@ public class AdminSettingsController {
             }
 
             Object value = request.getValue();
-            log.info("Admin updating single setting: {} = {}", key, value);
+
+            // Prevent saving masked values for sensitive fields to avoid data loss
+            if ("********".equals(value)) {
+                String keyName = key.contains(".") ? key.substring(key.lastIndexOf(".") + 1) : key;
+                if (isSensitiveFieldWithPath(keyName, key)) {
+                    log.warn(
+                            "Admin attempted to save masked value for sensitive field: {}. This operation is blocked to prevent data loss.",
+                            key);
+                    return ResponseEntity.badRequest()
+                            .body(
+                                    "Cannot save masked values for sensitive settings. Please provide the actual value.");
+                }
+            }
+
+            log.info("Admin updating single setting: {} = {}", key, logSafeValue(key, value));
             GeneralUtils.saveKeyToSettings(key, value);
 
-            // Track this as a pending change
-            pendingChanges.put(key, value);
+            applyLiveOrMarkPending(key, value);
 
             String escapedKey = HtmlUtils.htmlEscape(key);
             return ResponseEntity.ok(
@@ -465,6 +531,79 @@ public class AdminSettingsController {
             return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR)
                     .body(GENERIC_SERVER_ERROR);
         }
+    }
+
+    @GetMapping("/mcp/preflight")
+    @Operation(
+            summary = "Check whether MCP clients can connect",
+            description =
+                    "Probes the current MCP configuration, and the external IdP when one is used, for what OAuth-only clients such as ChatGPT and Claude need: reachable metadata, client registration, PKCE, signing keys, token audience and account binding. Admin access required.")
+    @ApiResponses(
+            value = {
+                @ApiResponse(responseCode = "200", description = "Preflight result"),
+                @ApiResponse(
+                        responseCode = "403",
+                        description = "Access denied - Admin role required")
+            })
+    public ResponseEntity<Map<String, Object>> mcpPreflight() {
+        return ResponseEntity.ok(mcpPreflightService.run());
+    }
+
+    @PostMapping("/check-issuer")
+    @Operation(
+            summary = "Check an OpenID Connect issuer answers discovery",
+            description =
+                    "Fetches <issuer>/.well-known/openid-configuration so a mistyped or"
+                            + " unreachable issuer is caught before it is saved. Admin access"
+                            + " required.")
+    @ApiResponses(
+            value = {
+                @ApiResponse(responseCode = "200", description = "Check completed"),
+                @ApiResponse(
+                        responseCode = "403",
+                        description = "Access denied - Admin role required")
+            })
+    public ResponseEntity<Map<String, Object>> checkIssuer(
+            @RequestBody Map<String, String> request) {
+        String issuer = request.get("issuer");
+        return ResponseEntity.ok(
+                Map.of("reachable", issuerDiscoveryProbe.answersDiscovery(issuer)));
+    }
+
+    @PostMapping("/setup-complete")
+    @Operation(
+            summary = "Mark first-run setup as complete",
+            description =
+                    "Records that an admin has finished the first-run setup wizard, so it is not"
+                            + " shown again. Applies immediately, without a restart. Admin access"
+                            + " required. The response says whether it also reached the settings"
+                            + " file; when it did not, setup is complete until the next restart.")
+    @ApiResponses(
+            value = {
+                @ApiResponse(responseCode = "200", description = "Setup marked complete"),
+                @ApiResponse(
+                        responseCode = "403",
+                        description = "Access denied - Admin role required")
+            })
+    public ResponseEntity<Map<String, Object>> completeSetup() {
+        // In memory first: the wizard must not come back because the settings file is
+        // read-only or the follow-up restart fails. The file only decides the next boot.
+        applicationProperties.getSystem().setSetupCompleted(true);
+        try {
+            GeneralUtils.saveKeyToSettings("system.setupCompleted", true);
+        } catch (IOException e) {
+            log.warn(
+                    "Setup is complete for this run but could not be recorded in the settings"
+                            + " file: {}",
+                    e.getMessage());
+            return ResponseEntity.ok(
+                    Map.of(
+                            "message",
+                            "Setup marked complete until the next restart.",
+                            "persisted",
+                            false));
+        }
+        return ResponseEntity.ok(Map.of("message", "Setup marked complete.", "persisted", true));
     }
 
     @PostMapping("/restart")
@@ -543,7 +682,8 @@ public class AdminSettingsController {
             pendingChanges.clear();
 
             // Give the HTTP response time to complete, then exit
-            new Thread(
+            Thread.ofVirtual()
+                    .start(
                             () -> {
                                 try {
                                     Thread.sleep(1000);
@@ -554,8 +694,7 @@ public class AdminSettingsController {
                                     log.error("Restart interrupted: {}", e.getMessage(), e);
                                     Thread.currentThread().interrupt();
                                 }
-                            })
-                    .start();
+                            });
 
             return ResponseEntity.ok(
                     Map.of(
@@ -572,6 +711,77 @@ public class AdminSettingsController {
         }
     }
 
+    /**
+     * Track a saved setting as awaiting restart, unless the running config can take it now. The
+     * User Preferences defaults are read per request by /config/app-config, so setting them on the
+     * live bean is enough and the admin doesn't need a restart to enforce "Hide unavailable tools".
+     */
+    private void applyLiveOrMarkPending(String key, Object value) {
+        if (applyLive(key, value)) {
+            pendingChanges.remove(key);
+        } else {
+            // pendingChanges is a ConcurrentHashMap and rejects null values.
+            pendingChanges.put(key, value != null ? value : "");
+        }
+    }
+
+    private boolean applyLive(String key, Object value) {
+        ApplicationProperties.Ui ui = applicationProperties.getUi();
+        Boolean flag = parseBoolean(value);
+        switch (key) {
+            case "ui.defaultHideUnavailableTools" -> {
+                if (flag == null) return false;
+                ui.setDefaultHideUnavailableTools(flag);
+            }
+            case "ui.defaultHideUnavailableConversions" -> {
+                if (flag == null) return false;
+                ui.setDefaultHideUnavailableConversions(flag);
+            }
+            case "ui.defaultToolPanelMode" -> {
+                if (!(value instanceof String mode)) return false;
+                ui.setDefaultToolPanelMode(mode);
+            }
+            case "ui.defaultStartupView" -> {
+                if (!(value instanceof String view)) return false;
+                ui.setDefaultStartupView(view);
+            }
+            default -> {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static Boolean parseBoolean(Object value) {
+        if (value instanceof Boolean b) return b;
+        if (value instanceof String s) {
+            if ("true".equalsIgnoreCase(s.trim())) return true;
+            if ("false".equalsIgnoreCase(s.trim())) return false;
+        }
+        return null;
+    }
+
+    /**
+     * Forward pending {@code aiEngine.*} changes to the engine after a save. Sends all accumulated
+     * pending changes, not just this save's: the running bean doesn't reflect unrestarted values.
+     */
+    private void maybePushAiEngineLive(Map<String, Object> changedSettings) {
+        boolean aiChangedNow =
+                changedSettings.keySet().stream().anyMatch(k -> k.startsWith("aiEngine."));
+        if (!aiChangedNow) {
+            return;
+        }
+        Map<String, Object> aiEnginePending = new HashMap<>();
+        for (Map.Entry<String, Object> entry : pendingChanges.entrySet()) {
+            if (entry.getKey().startsWith("aiEngine.")) {
+                aiEnginePending.put(entry.getKey(), entry.getValue());
+            }
+        }
+        if (!aiEnginePending.isEmpty()) {
+            aiEngineConfigSync.pushLiveAfterSave(aiEnginePending);
+        }
+    }
+
     private Object getSectionData(String sectionName) {
         if (sectionName == null || sectionName.trim().isEmpty()) {
             return null;
@@ -584,11 +794,15 @@ public class AdminSettingsController {
             case "endpoints" -> applicationProperties.getEndpoints();
             case "metrics" -> applicationProperties.getMetrics();
             case "mail" -> applicationProperties.getMail();
+            case "storage" -> applicationProperties.getStorage();
             case "premium" -> applicationProperties.getPremium();
             case "processexecutor", "processExecutor" -> applicationProperties.getProcessExecutor();
             case "autopipeline", "autoPipeline" -> applicationProperties.getAutoPipeline();
             case "legal" -> applicationProperties.getLegal();
             case "telegram" -> applicationProperties.getTelegram();
+            case "aiengine", "aiEngine" -> applicationProperties.getAiEngine();
+            case "mcp" -> applicationProperties.getMcp();
+            case "policies" -> applicationProperties.getPolicies();
             default -> null;
         };
     }
@@ -605,13 +819,18 @@ public class AdminSettingsController {
                     "endpoints",
                     "metrics",
                     "mail",
+                    "storage",
                     "premium",
                     "processExecutor",
                     "processexecutor",
                     "autoPipeline",
                     "autopipeline",
                     "legal",
-                    "telegram");
+                    "telegram",
+                    "aiEngine",
+                    "aiengine",
+                    "mcp",
+                    "policies");
 
     // Pattern to validate safe property paths - only alphanumeric, dots, and underscores
     private static final Pattern SAFE_KEY_PATTERN =
@@ -649,6 +868,38 @@ public class AdminSettingsController {
         return true;
     }
 
+    /**
+     * Minimum accepted value per bounded {@code aiEngine.*} numeric. A saved out-of-range value
+     * would make the engine reject every later push, including the one that fixes it.
+     */
+    private static final Map<String, Integer> AI_ENGINE_NUMERIC_MINIMUMS =
+            Map.of(
+                    "aiEngine.models.smartMaxTokens", 1,
+                    "aiEngine.models.fastMaxTokens", 1,
+                    "aiEngine.rag.topK", 1,
+                    "aiEngine.rag.maxSearches", 0,
+                    "aiEngine.limits.maxPages", 1,
+                    "aiEngine.limits.maxCharacters", 1,
+                    "aiEngine.limits.modelMaxConcurrency", 1);
+
+    private String validateAiEngineNumericSetting(String key, Object value) {
+        Integer min = AI_ENGINE_NUMERIC_MINIMUMS.get(key);
+        if (min == null || value == null) {
+            return null;
+        }
+        long parsed;
+        if (value instanceof Number number) {
+            parsed = number.longValue();
+        } else {
+            try {
+                parsed = Long.parseLong(value.toString().trim());
+            } catch (NumberFormatException e) {
+                return key + " must be a whole number";
+            }
+        }
+        return parsed < min ? key + " must be at least " + min : null;
+    }
+
     private String validatePipelinePathSetting(String key, Object value) {
         // Validate pipeline path settings
         if (key.startsWith("system.customPaths.pipeline.watchedFoldersDirs")
@@ -667,7 +918,7 @@ public class AdminSettingsController {
                 if (path != null && !path.trim().isEmpty()) {
                     try {
                         java.nio.file.Path normalized =
-                                java.nio.file.Paths.get(path.trim()).toAbsolutePath().normalize();
+                                java.nio.file.Path.of(path.trim()).toAbsolutePath().normalize();
                         String normalizedStr = normalized.toString();
 
                         // Check for duplicates
@@ -684,9 +935,9 @@ public class AdminSettingsController {
             // Check for overlapping paths
             java.util.List<String> pathList = new java.util.ArrayList<>(normalizedPaths);
             for (int i = 0; i < pathList.size(); i++) {
-                java.nio.file.Path path1 = java.nio.file.Paths.get(pathList.get(i));
+                java.nio.file.Path path1 = java.nio.file.Path.of(pathList.get(i));
                 for (int j = i + 1; j < pathList.size(); j++) {
-                    java.nio.file.Path path2 = java.nio.file.Paths.get(pathList.get(j));
+                    java.nio.file.Path path2 = java.nio.file.Path.of(pathList.get(j));
                     if (path1.startsWith(path2) || path2.startsWith(path1)) {
                         return "Overlapping paths detected: " + path1 + " and " + path2;
                     }
@@ -793,10 +1044,27 @@ public class AdminSettingsController {
         return masked;
     }
 
+    /**
+     * Value to log for a settings key, with secrets redacted: API keys, client secrets, mail
+     * passwords and the licence key travel this path and must not land in the log in cleartext. The
+     * licence key stays readable in the settings UI, so it is redacted here rather than by {@link
+     * #isSensitiveFieldWithPath}.
+     */
+    private Object logSafeValue(String key, Object value) {
+        String leaf = key.contains(".") ? key.substring(key.lastIndexOf('.') + 1) : key;
+        return "premium.key".equalsIgnoreCase(key) || isSensitiveFieldWithPath(leaf, key)
+                ? "<redacted>"
+                : value;
+    }
+
     /** Check if a field name indicates sensitive data with full path context */
     private boolean isSensitiveFieldWithPath(String fieldName, String fullPath) {
         String lowerField = fieldName.toLowerCase();
         String lowerPath = fullPath.toLowerCase();
+
+        if ("honorownerpasswords".equals(lowerField)) {
+            return false;
+        }
 
         // Don't mask premium.key specifically
         if ("key".equals(lowerField) && "premium.key".equals(lowerPath)) {
@@ -808,8 +1076,12 @@ public class AdminSettingsController {
             return true;
         }
 
-        // Check for fields containing 'password' or 'secret'
-        return lowerField.contains("password") || lowerField.contains("secret");
+        // Match secret-bearing names (apikey covers provider creds). "token" is a suffix
+        // match only, so it doesn't swallow numeric fields like smartMaxTokens.
+        return lowerField.contains("password")
+                || lowerField.contains("secret")
+                || lowerField.contains("apikey")
+                || lowerField.endsWith("token");
     }
 
     /** Create a masked representation for sensitive fields */
@@ -888,6 +1160,32 @@ public class AdminSettingsController {
         }
 
         return result;
+    }
+
+    /**
+     * Flattens a section payload to dotted leaf keys. The UI submits only the fields it changed, so
+     * a nested block arrives as a partial map - keeping it whole would make {@link #pendingChanges}
+     * forget the siblings a previous save of the same block set.
+     */
+    private void flattenSectionData(
+            String prefix,
+            Map<String, Object> sectionData,
+            Map<String, Object> flattened,
+            int depth) {
+        if (depth >= MAX_NESTING_DEPTH) {
+            throw new IllegalArgumentException("Maximum nesting depth exceeded");
+        }
+        for (Map.Entry<String, Object> entry : sectionData.entrySet()) {
+            String key = prefix + "." + entry.getKey();
+            Object value = entry.getValue();
+            if (value instanceof Map<?, ?> nested && !nested.isEmpty()) {
+                @SuppressWarnings("unchecked")
+                Map<String, Object> nestedMap = (Map<String, Object>) nested;
+                flattenSectionData(key, nestedMap, flattened, depth + 1);
+            } else {
+                flattened.put(key, value);
+            }
+        }
     }
 
     /**

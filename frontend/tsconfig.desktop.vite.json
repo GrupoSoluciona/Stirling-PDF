@@ -2,20 +2,42 @@
   "extends": "./tsconfig.proprietary.vite.json",
   "compilerOptions": {
     "paths": {
-      "@app/*": [
-        "src/desktop/*",
-        "src/proprietary/*",
-        "src/core/*"
+      "@editor/*": [
+        "./src/editor/desktop/*",
+        "./src/editor/cloud/*",
+        "./src/editor/proprietary/*",
+        "./src/editor/core/*"
       ],
-      "@proprietary/*": ["src/proprietary/*"],
-      "@core/*": ["src/core/*"]
+      "@editor/portal/*": [
+        "./src/editor/desktop/portal/*",
+        "./src/editor/cloud/portal/*",
+        "./src/editor/proprietary/portal/*",
+        "./src/editor/core/portal/*",
+        "./src/processor/desktop/*",
+        "./src/processor/proprietary/*"
+      ],
+      "@processor/*": [
+        "./src/processor/desktop/*",
+        "./src/processor/proprietary/*"
+      ],
+      "@processor-proprietary/*": ["./src/processor/proprietary/*"],
+      "@processor-cloud/*": ["./src/processor/cloud/*"],
+      "@editor-cloud/*": ["./src/editor/cloud/*"],
+      "@editor-proprietary/*": ["./src/editor/proprietary/*"],
+      "@editor-core/*": ["./src/editor/core/*"]
     }
   },
   "exclude": [
-    "src/core/**/*.test.ts*",
-    "src/core/**/*.spec.ts*",
-    "src/proprietary/**/*.test.ts*",
-    "src/proprietary/**/*.spec.ts*",
-    "node_modules"
+    "src/editor/core/**/*.test.ts*",
+    "src/editor/core/**/*.spec.ts*",
+    "src/editor/proprietary/**/*.test.ts*",
+    "src/editor/proprietary/**/*.spec.ts*",
+    "src/editor/cloud/**/*.test.ts*",
+    "src/editor/cloud/**/*.spec.ts*",
+    "src/editor/saas",
+    "src/processor/saas",
+    "src/processor/cloud/**/*.test.ts*",
+    "src/processor/proprietary/**/*.test.ts*",
+    "src/processor/proprietary/**/*.spec.ts*"
   ]
 }

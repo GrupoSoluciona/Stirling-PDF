@@ -12,6 +12,7 @@ import java.nio.file.*;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.security.MessageDigest;
 import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -44,7 +45,7 @@ public class GeneralUtils {
     private static final BigDecimal KIB = BigDecimal.valueOf(1024L);
     private static final BigDecimal LONG_MAX_DECIMAL = BigDecimal.valueOf(Long.MAX_VALUE);
 
-    private final Set<String> DEFAULT_VALID_SCRIPTS = Set.of("png_to_webp.py", "split_photos.py");
+    private final Set<String> DEFAULT_VALID_SCRIPTS = Set.of("png_to_webp.py");
     private final Set<String> DEFAULT_VALID_PIPELINE =
             Set.of(
                     "OCR images.json",
@@ -54,6 +55,10 @@ public class GeneralUtils {
 
     private final String DEFAULT_WEBUI_CONFIGS_DIR = "defaultWebUIConfigs";
     private final String PYTHON_SCRIPTS_DIR = "python";
+
+    // Extracted once per run. Rewriting a script while another request is exec-ing it
+    // races wherever rename is not atomic, such as 9p or NFS bind mounts.
+    private final Map<String, byte[]> BUNDLED_SCRIPTS = new ConcurrentHashMap<>();
     private final RegexPatternUtils patternCache = RegexPatternUtils.getInstance();
     // Valid size units used for convertSizeToBytes validation and parsing
     private final Set<String> VALID_SIZE_UNITS = Set.of("B", "KB", "MB", "GB", "TB");
@@ -255,7 +260,7 @@ public class GeneralUtils {
         String pattern = locationPattern;
         if (pattern.startsWith("file:")) {
             String rawPath = pattern.substring(5).replace("\\*", "").replace("/*", "");
-            Path normalizePath = Paths.get(rawPath).normalize();
+            Path normalizePath = Path.of(rawPath).normalize();
             pattern = "file:" + normalizePath.toString().replace("\\", "/") + "/*";
         }
         return ResourcePatternUtils.getResourcePatternResolver(resourceLoader)
@@ -344,7 +349,7 @@ public class GeneralUtils {
      * @param host the hostname to resolve
      * @return {@code true} if the host should be considered unsafe
      */
-    private boolean isDisallowedNetworkLocation(String host) {
+    public boolean isDisallowedNetworkLocation(String host) {
         // Resolution is delegated to the JVM/OS resolver which already applies system
         // configured query limits and timeouts. We only need the resolved addresses here so
         // that we can enforce the MAX_DNS_ADDRESSES limit and perform the sensitive range
@@ -637,11 +642,7 @@ public class GeneralUtils {
         if (pages == null) {
             return List.of(1); // Default to first page if input is null
         }
-        try {
-            return parsePageList(pages.split(","), totalPages, oneBased);
-        } catch (NumberFormatException e) {
-            return List.of(1); // Default to first page if input is invalid
-        }
+        return parsePageList(pages.split(","), totalPages, oneBased);
     }
 
     public List<Integer> parsePageList(String[] pages, int totalPages) {
@@ -649,25 +650,32 @@ public class GeneralUtils {
     }
 
     public List<Integer> parsePageList(String[] pages, int totalPages, boolean oneBased) {
-        List<Integer> result = new ArrayList<>();
+        // Use LinkedHashSet to prevent duplicates from inflating size and triggering maxSize guard
+        Set<Integer> result = new LinkedHashSet<>();
         int offset = oneBased ? 1 : 0;
+        int maxSize = Math.max(1000, totalPages * 3);
         for (String page : pages) {
-            if ("all".equalsIgnoreCase(page)) {
+            String trimmedPage = page == null ? "" : page.trim();
+            if ("all".equalsIgnoreCase(trimmedPage)) {
 
                 for (int i = 0; i < totalPages; i++) {
                     result.add(i + offset);
                 }
-            } else if (page.contains(",")) {
+            } else if (trimmedPage.contains(",")) {
                 // Split the string into parts, could be single pages or ranges
-                String[] parts = page.split(",");
+                String[] parts = trimmedPage.split(",");
                 for (String part : parts) {
                     result.addAll(handlePart(part, totalPages, offset));
                 }
             } else {
-                result.addAll(handlePart(page, totalPages, offset));
+                result.addAll(handlePart(trimmedPage, totalPages, offset));
+            }
+            if (result.size() > maxSize) {
+                throw new IllegalArgumentException(
+                        "Page list exceeds maximum allowed size of " + maxSize);
             }
         }
-        return result;
+        return new ArrayList<>(result);
     }
 
     /*
@@ -690,11 +698,7 @@ public class GeneralUtils {
         List<Integer> results = new ArrayList<>();
         DoubleEvaluator evaluator = new DoubleEvaluator();
 
-        // Validate the expression format
-        if (!RegexPatternUtils.getInstance()
-                .getMathExpressionPattern()
-                .matcher(expression.trim())
-                .matches()) {
+        if (!isMathExpression(expression)) {
             throw new IllegalArgumentException("Invalid expression format: " + expression);
         }
 
@@ -724,6 +728,28 @@ public class GeneralUtils {
         }
 
         return results;
+    }
+
+    private boolean isMathExpression(String expression) {
+        return patternCache.getMathExpressionPattern().matcher(expression.trim()).matches();
+    }
+
+    /*
+     * Whether a token is a well-formed n-function. getMathExpressionPattern only restricts the
+     * characters, so "n+" passes it; the expression is parsed once to reject tokens the evaluator
+     * cannot read. Parsing succeeds or fails on structure alone, so a single n is enough.
+     */
+    private boolean isNFunction(String expression) {
+        if (!isMathExpression(expression)) {
+            return false;
+        }
+        try {
+            new DoubleEvaluator().evaluate(sanitizeNFunction(expression.trim(), 1));
+            return true;
+        } catch (Exception e) {
+            log.debug("Not an n-function: '{}': {}", expression, e.getMessage());
+            return false;
+        }
     }
 
     private String sanitizeNFunction(String expression, int nValue) {
@@ -788,25 +814,128 @@ public class GeneralUtils {
         return text;
     }
 
+    /**
+     * Rejects malformed selections (negatives, text, backwards ranges, only commas) and ones that
+     * match no page at all; numbers outside the document are fine while something else matches, as
+     * batches mix sizes. A range may start at 0, which the parser reads as page 1.
+     */
+    public void requireValidPageSelection(String selection, int totalPages) {
+        checkPageSelection(selection, totalPages, true);
+    }
+
+    /**
+     * Rejects only malformed selections, including one made only of commas; one that matches no
+     * page is allowed, for callers such as filters where a short file simply has nothing to match.
+     */
+    public void requireWellFormedPageSelection(String selection, int totalPages) {
+        checkPageSelection(selection, totalPages, false);
+    }
+
+    private void checkPageSelection(String selection, int totalPages, boolean requireMatch) {
+        if (selection == null || selection.isBlank()) {
+            return;
+        }
+        List<String> malformed = new ArrayList<>();
+        List<String> outOfRange = new ArrayList<>();
+        boolean matchesAPage = false;
+        boolean hasToken = false;
+        for (String raw : selection.split(",")) {
+            String token = raw.trim();
+            if (token.isEmpty()) {
+                continue;
+            }
+            hasToken = true;
+            if ("all".equalsIgnoreCase(token)) {
+                matchesAPage = matchesAPage || totalPages > 0;
+                continue;
+            }
+            if (token.contains("n") && isNFunction(token)) {
+                if (totalPages > 0 && !evaluateNFunc(token, totalPages).isEmpty()) {
+                    matchesAPage = true;
+                } else {
+                    outOfRange.add(token);
+                }
+                continue;
+            }
+            switch (classifyPageToken(token, totalPages)) {
+                case IN_RANGE -> matchesAPage = true;
+                case OUT_OF_RANGE -> outOfRange.add(token);
+                case MALFORMED -> malformed.add(token);
+            }
+        }
+        List<String> invalid = hasToken ? malformed : List.of(selection);
+        if (requireMatch && invalid.isEmpty() && !matchesAPage) {
+            invalid = outOfRange.isEmpty() ? List.of(selection) : outOfRange;
+        }
+        if (!invalid.isEmpty()) {
+            throw new IllegalArgumentException(
+                    "Invalid page selection '"
+                            + String.join(",", invalid)
+                            + "': pages are numbered 1 to "
+                            + totalPages
+                            + ".");
+        }
+    }
+
+    private enum PageToken {
+        IN_RANGE,
+        OUT_OF_RANGE,
+        MALFORMED
+    }
+
+    private static PageToken classifyPageToken(String token, int totalPages) {
+        try {
+            if (token.matches("\\d+")) {
+                int page = Integer.parseInt(token);
+                return page >= 1 && page <= totalPages
+                        ? PageToken.IN_RANGE
+                        : PageToken.OUT_OF_RANGE;
+            }
+            if (token.matches("\\d+\\s*-\\s*\\d*")) {
+                String[] range = token.split("-", -1);
+                int start = Math.max(1, Integer.parseInt(range[0].trim()));
+                int end =
+                        range[1].isBlank()
+                                ? Math.max(start, totalPages)
+                                : Integer.parseInt(range[1].trim());
+                if (end < start) {
+                    return PageToken.MALFORMED;
+                }
+                return start <= totalPages ? PageToken.IN_RANGE : PageToken.OUT_OF_RANGE;
+            }
+        } catch (NumberFormatException e) {
+            return PageToken.MALFORMED;
+        }
+        return PageToken.MALFORMED;
+    }
+
     private List<Integer> handlePart(String part, int totalPages, int offset) {
         List<Integer> partResult = new ArrayList<>();
+        String trimmedPart = part == null ? "" : part.trim();
+        if (trimmedPart.isEmpty()) {
+            return partResult;
+        }
 
-        // First check for n-syntax because it should not be processed as a range
-        if (part.contains("n")) {
-            partResult = evaluateNFunc(part, totalPages);
+        // First check for n-syntax because it should not be processed as a range. A token that
+        // only contains an "n" ("no", "and") or is not a well-formed expression ("n+") must not
+        // reach evaluateNFunc, which throws and would fail the whole list; it falls through and
+        // is dropped like any other bad token.
+        if (trimmedPart.contains("n") && isNFunction(trimmedPart)) {
+            partResult = evaluateNFunc(trimmedPart, totalPages);
             // Adjust the results according to the offset
             for (int i = 0; i < partResult.size(); i++) {
                 int adjustedValue = partResult.get(i) - 1 + offset;
                 partResult.set(i, adjustedValue);
             }
-        } else if (part.contains("-")) {
+        } else if (trimmedPart.contains("-")) {
             // Process ranges only if it's not n-syntax
-            String[] rangeParts = part.split("-");
+            // Limit -1 keeps empty parts, so a bare "-" is an invalid range, not an empty array.
+            String[] rangeParts = trimmedPart.split("-", -1);
             try {
-                int start = Integer.parseInt(rangeParts[0]);
+                int start = Integer.parseInt(rangeParts[0].trim());
                 int end =
-                        (rangeParts.length > 1 && !rangeParts[1].isEmpty())
-                                ? Integer.parseInt(rangeParts[1])
+                        (rangeParts.length > 1 && !rangeParts[1].trim().isEmpty())
+                                ? Integer.parseInt(rangeParts[1].trim())
                                 : totalPages;
                 for (int i = start; i <= end; i++) {
                     if (i >= 1 && i <= totalPages) {
@@ -814,24 +943,24 @@ public class GeneralUtils {
                     }
                 }
             } catch (NumberFormatException e) {
-                log.debug("Invalid range: {}", part);
+                log.debug("Invalid range: {}", trimmedPart);
             }
         } else {
             // This is a single page number
             try {
-                int pageNum = Integer.parseInt(part.trim());
+                int pageNum = Integer.parseInt(trimmedPart);
                 if (pageNum >= 1 && pageNum <= totalPages) {
                     partResult.add(pageNum - 1 + offset);
                 }
             } catch (NumberFormatException e) {
-                log.debug("Invalid page number: {}", part);
+                log.debug("Invalid page number: {}", trimmedPart);
             }
         }
         return partResult;
     }
 
     public boolean createDir(String path) {
-        Path folder = Paths.get(path);
+        Path folder = Path.of(path);
         if (!Files.exists(folder)) {
             try {
                 Files.createDirectories(folder);
@@ -859,12 +988,55 @@ public class GeneralUtils {
      *                  Internal Implementation Details                       *
      *------------------------------------------------------------------------*/
 
+    /**
+     * Guards the read-modify-write cycle below. Every writer reloads the whole file, edits one key
+     * and writes it all back, so two unsynchronised writers would silently drop one another's keys.
+     */
+    private final Object SETTINGS_WRITE_LOCK = new Object();
+
+    /** Dotted-notation separator for settings keys; a literal, so compile it once. */
+    private final Pattern SETTINGS_KEY_SEPARATOR = Pattern.compile("\\.");
+
     public void saveKeyToSettings(String key, Object newValue) throws IOException {
-        String[] keyArray = key.split("\\.");
-        Path settingsPath = Paths.get(InstallationPathConfig.getSettingsPath());
-        YamlHelper settingsYaml = new YamlHelper(settingsPath);
-        settingsYaml.updateValue(Arrays.asList(keyArray), newValue);
-        settingsYaml.saveOverride(settingsPath);
+        synchronized (SETTINGS_WRITE_LOCK) {
+            String[] keyArray = SETTINGS_KEY_SEPARATOR.split(key);
+            Path settingsPath = Path.of(InstallationPathConfig.getSettingsPath());
+            YamlHelper settingsYaml = new YamlHelper(settingsPath);
+            settingsYaml.updateValue(Arrays.asList(keyArray), newValue);
+            settingsYaml.saveOverride(settingsPath);
+        }
+    }
+
+    /**
+     * Updates multiple settings in a single transaction. This ensures that nested settings (e.g.,
+     * oauth2.client.google.*) don't lose sibling values when partial updates are made.
+     *
+     * <p>Instead of multiple read-update-write cycles (which could cause race conditions), this
+     * method loads the YAML once, applies all updates, and saves once.
+     *
+     * @param settingsMap Map of dotted-notation keys to values to update
+     * @throws IOException if file read/write fails
+     */
+    public void updateSettingsTransactional(Map<String, Object> settingsMap) throws IOException {
+        if (settingsMap == null || settingsMap.isEmpty()) {
+            return;
+        }
+
+        synchronized (SETTINGS_WRITE_LOCK) {
+            Path settingsPath = Path.of(InstallationPathConfig.getSettingsPath());
+            YamlHelper settingsYaml = new YamlHelper(settingsPath);
+
+            // Apply all updates to the same YamlHelper instance
+            for (Map.Entry<String, Object> entry : settingsMap.entrySet()) {
+                String key = entry.getKey();
+                Object value = entry.getValue();
+                String[] keyArray = SETTINGS_KEY_SEPARATOR.split(key);
+                settingsYaml.updateValue(Arrays.asList(keyArray), value);
+            }
+
+            // Save only once after all updates are applied
+            settingsYaml.saveOverride(settingsPath);
+        }
     }
 
     /*
@@ -905,7 +1077,7 @@ public class GeneralUtils {
             }
 
             // If no MAC address found, use hostname as fallback
-            if (sb.length() == 0) {
+            if (sb.isEmpty()) {
                 String hostname = InetAddress.getLocalHost().getHostName();
                 sb.append(hostname != null ? hostname : "unknown-host");
                 log.warn("No MAC address found, using hostname for fingerprint generation");
@@ -938,11 +1110,11 @@ public class GeneralUtils {
      */
     public void extractPipeline() throws IOException {
         Path pipelineDir =
-                Paths.get(InstallationPathConfig.getPipelinePath(), DEFAULT_WEBUI_CONFIGS_DIR);
+                Path.of(InstallationPathConfig.getPipelinePath(), DEFAULT_WEBUI_CONFIGS_DIR);
         Files.createDirectories(pipelineDir);
 
         for (String name : DEFAULT_VALID_PIPELINE) {
-            if (!Paths.get(name).getFileName().toString().equals(name)) {
+            if (!Path.of(name).getFileName().toString().equals(name)) {
                 log.error("Invalid pipeline file name: {}", name);
                 throw new IllegalArgumentException("Invalid pipeline file name: " + name);
             }
@@ -978,28 +1150,60 @@ public class GeneralUtils {
             throw new IllegalArgumentException(
                     "scriptName must not contain path traversal characters");
         }
-        if (!Paths.get(scriptName).getFileName().toString().equals(scriptName)) {
+        if (!Path.of(scriptName).getFileName().toString().equals(scriptName)) {
             throw new IllegalArgumentException(
                     "scriptName must not contain path traversal characters");
         }
 
         if (!DEFAULT_VALID_SCRIPTS.contains(scriptName)) {
-            throw new IllegalArgumentException(
-                    "scriptName must be either 'png_to_webp.py' or 'split_photos.py'");
+            throw new IllegalArgumentException("scriptName must be 'png_to_webp.py'");
         }
 
-        Path scriptsDir = Paths.get(InstallationPathConfig.getScriptsPath(), PYTHON_SCRIPTS_DIR);
-        Files.createDirectories(scriptsDir);
-
+        Path scriptsDir = Path.of(InstallationPathConfig.getScriptsPath(), PYTHON_SCRIPTS_DIR);
         Path target = scriptsDir.resolve(scriptName);
+
         ClassPathResource res =
                 new ClassPathResource("static/" + PYTHON_SCRIPTS_DIR + "/" + scriptName);
+        byte[] bundled = bundledScript(scriptName, res);
+        if (holdsBundledScript(target, bundled)) {
+            return target;
+        }
+
+        synchronized (BUNDLED_SCRIPTS) {
+            if (holdsBundledScript(target, bundled)) {
+                return target;
+            }
+            Files.createDirectories(scriptsDir);
+            copyResourceToFile(res, target);
+            return target;
+        }
+    }
+
+    private byte[] bundledScript(String scriptName, ClassPathResource res) throws IOException {
+        byte[] cached = BUNDLED_SCRIPTS.get(scriptName);
+        if (cached != null) {
+            return cached;
+        }
         if (!res.exists()) {
             log.error("Resource not found: {}", res.getPath());
             throw new IOException("Resource not found: " + res.getPath());
         }
-        copyResourceToFile(res, target);
-        return target;
+        byte[] contents;
+        try (InputStream in = res.getInputStream()) {
+            contents = in.readAllBytes();
+        }
+        BUNDLED_SCRIPTS.putIfAbsent(scriptName, contents);
+        return BUNDLED_SCRIPTS.get(scriptName);
+    }
+
+    private boolean holdsBundledScript(Path target, byte[] bundled) {
+        try {
+            return Files.isRegularFile(target, LinkOption.NOFOLLOW_LINKS)
+                    && Files.size(target) == bundled.length
+                    && Arrays.equals(Files.readAllBytes(target), bundled);
+        } catch (IOException e) {
+            return false;
+        }
     }
 
     /*
@@ -1147,4 +1351,183 @@ public class GeneralUtils {
             }
         }
     }
+
+    public String getLocalNetworkIp() {
+        String routed = detectLocalIpViaDefaultRoute();
+        if (routed != null) {
+            return routed;
+        }
+        try {
+            return selectBestSiteLocalIp(collectInterfaceInfo());
+        } catch (Exception e) {
+            log.warn("Failed to detect local network IP", e);
+            return null;
+        }
+    }
+
+    private String detectLocalIpViaDefaultRoute() {
+        try (DatagramSocket socket = new DatagramSocket()) {
+            socket.connect(InetAddress.getByName("8.8.8.8"), 53);
+            InetAddress local = socket.getLocalAddress();
+            if (local instanceof Inet4Address
+                    && !local.isAnyLocalAddress()
+                    && !local.isLoopbackAddress()
+                    && !local.isLinkLocalAddress()) {
+                return local.getHostAddress();
+            }
+        } catch (Exception e) {
+            log.debug("Default-route IP detection failed; will scan interfaces", e);
+        }
+        return null;
+    }
+
+    private List<NetworkInterfaceInfo> collectInterfaceInfo() throws SocketException {
+        List<NetworkInterfaceInfo> infos = new ArrayList<>();
+        Enumeration<NetworkInterface> interfaces = NetworkInterface.getNetworkInterfaces();
+        if (interfaces == null) {
+            return infos;
+        }
+        while (interfaces.hasMoreElements()) {
+            NetworkInterface iface = interfaces.nextElement();
+
+            List<String> siteLocalIpv4s = new ArrayList<>();
+            Enumeration<InetAddress> addresses = iface.getInetAddresses();
+            while (addresses.hasMoreElements()) {
+                InetAddress addr = addresses.nextElement();
+                if (addr instanceof Inet4Address && addr.isSiteLocalAddress()) {
+                    siteLocalIpv4s.add(addr.getHostAddress());
+                }
+            }
+            if (siteLocalIpv4s.isEmpty()) {
+                continue;
+            }
+
+            try {
+                byte[] mac = iface.getHardwareAddress();
+                infos.add(
+                        new NetworkInterfaceInfo(
+                                iface.getName(),
+                                iface.getDisplayName(),
+                                iface.getIndex(),
+                                iface.isUp(),
+                                iface.isLoopback(),
+                                iface.isPointToPoint(),
+                                iface.isVirtual(),
+                                mac != null && mac.length > 0,
+                                siteLocalIpv4s));
+            } catch (SocketException e) {
+                log.debug("Skipping interface {} while scanning for local IP", iface.getName(), e);
+            }
+        }
+        return infos;
+    }
+
+    static String selectBestSiteLocalIp(List<NetworkInterfaceInfo> interfaces) {
+        return interfaces.stream()
+                .filter(i -> i.up() && !i.loopback() && !i.pointToPoint() && !i.virtual())
+                .filter(i -> !isLikelyVirtualInterface(i.name(), i.displayName()))
+                .flatMap(
+                        i ->
+                                i.siteLocalIpv4s().stream()
+                                        .map(
+                                                ip ->
+                                                        new ScoredAddress(
+                                                                ip,
+                                                                scoreInterface(i, ip),
+                                                                i.index())))
+                .max(
+                        Comparator.comparingInt(ScoredAddress::score)
+                                .thenComparing(
+                                        Comparator.comparingInt(ScoredAddress::interfaceIndex)
+                                                .reversed()))
+                .map(ScoredAddress::ip)
+                .orElse(null);
+    }
+
+    private static int scoreInterface(NetworkInterfaceInfo iface, String ip) {
+        int score = 0;
+        if (isLikelyPhysicalInterface(iface.name(), iface.displayName())) {
+            score += 100;
+        }
+        if (iface.hasHardwareAddress()) {
+            score += 20;
+        }
+        if (ip.startsWith("192.168.")) {
+            score += 30;
+        } else if (ip.startsWith("10.")) {
+            score += 20;
+        } else {
+            score += 5;
+        }
+        return score;
+    }
+
+    static boolean isLikelyVirtualInterface(String name, String displayName) {
+        String n = name == null ? "" : name.toLowerCase(Locale.ROOT);
+        String d = displayName == null ? "" : displayName.toLowerCase(Locale.ROOT);
+        String[] namePrefixes = {
+            "tun", "tap", "utun", "veth", "virbr", "vmnet", "docker", "br-", "wg", "ppp", "awdl",
+            "llw"
+        };
+        for (String prefix : namePrefixes) {
+            if (n.startsWith(prefix)) {
+                return true;
+            }
+        }
+        String[] displayMarkers = {
+            "vmware",
+            "virtualbox",
+            "virtual box",
+            "vbox",
+            "hyper-v",
+            "hyperv",
+            "vethernet",
+            "windows subsystem for linux",
+            "wsl",
+            "docker",
+            "tap-windows",
+            "tunnel",
+            "vpn",
+            "zerotier",
+            "tailscale",
+            "bluetooth",
+            "teredo",
+            "isatap",
+            "loopback",
+            "pseudo",
+            "virtual"
+        };
+        for (String marker : displayMarkers) {
+            if (d.contains(marker)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean isLikelyPhysicalInterface(String name, String displayName) {
+        String n = name == null ? "" : name.toLowerCase(Locale.ROOT);
+        String d = displayName == null ? "" : displayName.toLowerCase(Locale.ROOT);
+        return n.startsWith("eth")
+                || n.startsWith("en")
+                || n.startsWith("wl")
+                || n.startsWith("em")
+                || d.contains("ethernet")
+                || d.contains("wi-fi")
+                || d.contains("wifi")
+                || d.contains("wireless");
+    }
+
+    record NetworkInterfaceInfo(
+            String name,
+            String displayName,
+            int index,
+            boolean up,
+            boolean loopback,
+            boolean pointToPoint,
+            boolean virtual,
+            boolean hasHardwareAddress,
+            List<String> siteLocalIpv4s) {}
+
+    private record ScoredAddress(String ip, int score, int interfaceIndex) {}
 }

@@ -1,7 +1,6 @@
 package stirling.software.SPDF.controller.api.misc;
 
 import java.awt.Color;
-import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.util.List;
 import java.util.Locale;
@@ -10,8 +9,9 @@ import org.apache.pdfbox.pdmodel.PDDocument;
 import org.apache.pdfbox.pdmodel.PDPage;
 import org.apache.pdfbox.pdmodel.PDPageContentStream;
 import org.apache.pdfbox.pdmodel.common.PDRectangle;
-import org.apache.pdfbox.pdmodel.font.PDType1Font;
-import org.apache.pdfbox.pdmodel.font.Standard14Fonts;
+import org.apache.pdfbox.pdmodel.font.PDFont;
+import org.apache.pdfbox.util.Matrix;
+import org.springframework.core.io.Resource;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.ModelAttribute;
@@ -20,14 +20,24 @@ import org.springframework.web.multipart.MultipartFile;
 import io.github.pixee.security.Filenames;
 import io.swagger.v3.oas.annotations.Operation;
 
+import jakarta.validation.Valid;
+
 import lombok.RequiredArgsConstructor;
 
 import stirling.software.SPDF.config.swagger.StandardPdfResponse;
 import stirling.software.SPDF.model.api.misc.AddPageNumbersRequest;
 import stirling.software.common.annotations.AutoJobPostMapping;
 import stirling.software.common.annotations.api.MiscApi;
+import stirling.software.common.enumeration.ResourceWeight;
+import stirling.software.common.model.tool.ToolFormat;
+import stirling.software.common.model.tool.ToolIO;
 import stirling.software.common.service.CustomPDFDocumentFactory;
 import stirling.software.common.util.GeneralUtils;
+import stirling.software.common.util.PdfAccessibleText;
+import stirling.software.common.util.PdfAccessibleText.Face;
+import stirling.software.common.util.PdfAccessibleText.Pagination;
+import stirling.software.common.util.TempFile;
+import stirling.software.common.util.TempFileManager;
 import stirling.software.common.util.WebResponseUtils;
 
 @MiscApi
@@ -35,16 +45,19 @@ import stirling.software.common.util.WebResponseUtils;
 public class PageNumbersController {
 
     private final CustomPDFDocumentFactory pdfDocumentFactory;
+    private final TempFileManager tempFileManager;
 
-    @AutoJobPostMapping(value = "/add-page-numbers", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
+    @AutoJobPostMapping(
+            value = "/add-page-numbers",
+            consumes = MediaType.MULTIPART_FORM_DATA_VALUE,
+            resourceWeight = ResourceWeight.SMALL_WEIGHT)
     @StandardPdfResponse
+    @ToolIO(produces = ToolFormat.PDF)
     @Operation(
             summary = "Add page numbers to a PDF document",
-            description =
-                    "This operation takes an input PDF file and adds page numbers to it. Input:PDF"
-                            + " Output:PDF Type:SISO")
-    public ResponseEntity<byte[]> addPageNumbers(@ModelAttribute AddPageNumbersRequest request)
-            throws IOException {
+            description = "This operation takes an input PDF file and adds page numbers to it.")
+    public ResponseEntity<Resource> addPageNumbers(
+            @Valid @ModelAttribute AddPageNumbersRequest request) throws IOException {
 
         MultipartFile file = request.getFileInput();
         String customMargin = request.getCustomMargin();
@@ -90,34 +103,59 @@ public class PageNumbersController {
                 customText = "{n}";
             }
 
+            GeneralUtils.requireValidPageSelection(pagesToNumber, document.getNumberOfPages());
             List<Integer> pagesToNumberList =
                     GeneralUtils.parsePageList(
                             pagesToNumber.split(","), document.getNumberOfPages());
 
             // Clamp position to 1..9 (1 = top-left, 9 = bottom-right)
             int pos = Math.max(1, Math.min(9, position));
+            // Loaded once so the saved file carries a single subset, not one per page
+            PDFont currentFont =
+                    PdfAccessibleText.embedFont(
+                            document,
+                            switch (fontType == null ? "" : fontType.toLowerCase(Locale.ROOT)) {
+                                case "courier" -> Face.MONO;
+                                case "times" -> Face.SERIF;
+                                default -> Face.SANS;
+                            });
+            Pagination artifactType =
+                    switch ((pos - 1) / 3) {
+                        case 0 -> Pagination.HEADER;
+                        case 2 -> Pagination.FOOTER;
+                        default -> Pagination.OTHER;
+                    };
+            // Worded labels (e.g. Bates) stay unmarked in untagged docs so a later tagging pass
+            // keeps them; tagged docs can't hold unmarked content, so they're artifacts there
+            String filename =
+                    GeneralUtils.removeExtension(
+                            Filenames.toSimpleFileName(file.getOriginalFilename()));
+            boolean wordedLabel =
+                    customText
+                            .replace("{n}", "")
+                            .replace("{total}", "")
+                            .replace("{filename}", filename)
+                            .matches("(?s).*\\p{L}.*");
+            boolean asArtifact =
+                    !wordedLabel || document.getDocumentCatalog().getStructureTreeRoot() != null;
 
             for (int i : pagesToNumberList) {
                 PDPage page = document.getPage(i);
-                PDRectangle pageSize = page.getMediaBox();
+                PDRectangle cropBox = page.getCropBox();
+                int rotation = page.getRotation();
+                // The page as a reader sees it. The anchors below are laid out on it, then mapped
+                // back to the page's own unrotated space, where the content stream draws.
+                PDRectangle pageSize =
+                        rotation == 90 || rotation == 270
+                                ? new PDRectangle(cropBox.getHeight(), cropBox.getWidth())
+                                : new PDRectangle(cropBox.getWidth(), cropBox.getHeight());
 
                 String nFormatted = String.format(formatN, pageNumber);
                 String text =
                         customText
                                 .replace("{n}", nFormatted)
                                 .replace("{total}", String.valueOf(document.getNumberOfPages()))
-                                .replace(
-                                        "{filename}",
-                                        GeneralUtils.removeExtension(
-                                                Filenames.toSimpleFileName(
-                                                        file.getOriginalFilename())));
-
-                PDType1Font currentFont =
-                        switch (fontType == null ? "" : fontType.toLowerCase(Locale.ROOT)) {
-                            case "courier" -> new PDType1Font(Standard14Fonts.FontName.COURIER);
-                            case "times" -> new PDType1Font(Standard14Fonts.FontName.TIMES_ROMAN);
-                            default -> new PDType1Font(Standard14Fonts.FontName.HELVETICA);
-                        };
+                                .replace("{filename}", filename);
 
                 // Text dimensions and font metrics
                 float textWidth = currentFont.getStringWidth(text) / 1000f * fontSize;
@@ -157,6 +195,21 @@ public class PageNumbersController {
                             default -> botY;
                         };
 
+                float originX =
+                        switch (rotation) {
+                            case 90 -> cropBox.getUpperRightX() - y;
+                            case 180 -> cropBox.getUpperRightX() - x;
+                            case 270 -> cropBox.getLowerLeftX() + y;
+                            default -> cropBox.getLowerLeftX() + x;
+                        };
+                float originY =
+                        switch (rotation) {
+                            case 90 -> cropBox.getLowerLeftY() + x;
+                            case 180 -> cropBox.getUpperRightY() - y;
+                            case 270 -> cropBox.getUpperRightY() - x;
+                            default -> cropBox.getLowerLeftY() + y;
+                        };
+
                 try (PDPageContentStream contentStream =
                         new PDPageContentStream(
                                 document,
@@ -164,24 +217,37 @@ public class PageNumbersController {
                                 PDPageContentStream.AppendMode.APPEND,
                                 true,
                                 true)) {
+                    if (asArtifact) {
+                        // Pagination artifact keeps PDF/UA happy and screen readers skip it
+                        PdfAccessibleText.beginArtifact(contentStream, artifactType);
+                    }
                     contentStream.beginText();
                     contentStream.setFont(currentFont, fontSize);
                     contentStream.setNonStrokingColor(color);
-                    contentStream.newLineAtOffset(x, y);
+                    // /Rotate turns the page clockwise for display, so the text is turned the
+                    // same angle the other way to read upright.
+                    contentStream.setTextMatrix(
+                            Matrix.getRotateInstance(Math.toRadians(rotation), originX, originY));
                     contentStream.showText(text);
                     contentStream.endText();
+                    if (asArtifact) {
+                        contentStream.endMarkedContent();
+                    }
                 }
 
                 pageNumber++;
             }
 
-            ByteArrayOutputStream baos = new ByteArrayOutputStream();
-            document.save(baos);
+            TempFile tempOut = tempFileManager.createManagedTempFile(".pdf");
+            try {
+                document.save(tempOut.getFile());
+            } catch (IOException e) {
+                tempOut.close();
+                throw e;
+            }
 
-            return WebResponseUtils.bytesToWebResponse(
-                    baos.toByteArray(),
-                    GeneralUtils.generateFilename(
-                            file.getOriginalFilename(), "_page_numbers_added.pdf"));
+            return WebResponseUtils.pdfFileToWebResponse(
+                    tempOut, GeneralUtils.generateFilename(file.getOriginalFilename(), ".pdf"));
         }
     }
 }

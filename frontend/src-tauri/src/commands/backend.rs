@@ -1,14 +1,39 @@
-use tauri_plugin_shell::ShellExt;
-use tauri::Manager;
-use std::sync::Mutex;
-use std::path::{Path, PathBuf};
-use crate::utils::{add_log, app_data_dir};
 use crate::state::connection_state::{AppConnectionState, ConnectionMode};
+use crate::utils::{add_log, app_data_dir};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tauri::Manager;
+use tauri_plugin_shell::ShellExt;
+
+/// Removes shutdown markers left by previous sessions. The current path cannot
+/// exist yet, so it is never a sweep target.
+fn sweep_stale_shutdown_files(work_dir: &Path, keep: &Path) {
+    let Ok(entries) = std::fs::read_dir(work_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path == keep {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        if name.starts_with(".backend-stop") {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
 
 // Store backend process handle and port globally
 static BACKEND_PROCESS: Mutex<Option<tauri_plugin_shell::process::CommandChild>> = Mutex::new(None);
 static BACKEND_STARTING: Mutex<bool> = Mutex::new(false);
 static BACKEND_PORT: Mutex<Option<u16>> = Mutex::new(None);
+// Set by the event loop when the backend exits, so cleanup can wait for it.
+static BACKEND_EXITED: AtomicBool = AtomicBool::new(true);
+static BACKEND_SHUTDOWN_FILE: Mutex<Option<PathBuf>> = Mutex::new(None);
 
 // Helper function to reset starting flag
 fn reset_starting_flag() {
@@ -21,8 +46,9 @@ fn extract_port_from_running_log(log_line: &str) -> Option<u16> {
     // Look for pattern: "running on port: PORT"
     if let Some(start) = log_line.find("running on port: ") {
         let after_prefix = &log_line[start + 17..]; // Skip "running on port: "
-        // Take digits until whitespace or end of line
-        let port_str: String = after_prefix.chars()
+                                                    // Take digits until whitespace or end of line
+        let port_str: String = after_prefix
+            .chars()
             .take_while(|c| c.is_ascii_digit())
             .collect();
         return port_str.parse::<u16>().ok();
@@ -55,7 +81,7 @@ fn check_backend_status() -> Result<(), String> {
 }
 
 // Find the bundled JRE and return the java executable path
-fn find_bundled_jre(resource_dir: &PathBuf) -> Result<PathBuf, String> {
+fn find_bundled_jre(resource_dir: &Path) -> Result<PathBuf, String> {
     let jre_dir = resource_dir.join("runtime").join("jre");
     let java_executable = if cfg!(windows) {
         jre_dir.join("bin").join("java.exe")
@@ -73,12 +99,44 @@ fn find_bundled_jre(resource_dir: &PathBuf) -> Result<PathBuf, String> {
     Ok(java_executable)
 }
 
+#[cfg(not(windows))]
+fn jpdfium_native_dir(java_path: &Path) -> Option<PathBuf> {
+    let (os, bridge) = if cfg!(target_os = "macos") {
+        ("darwin", "libjpdfium.dylib")
+    } else {
+        ("linux", "libjpdfium.so")
+    };
+    let arch = match std::env::consts::ARCH {
+        "aarch64" => "arm64",
+        "x86_64" => "x64",
+        other => other,
+    };
+    let dir = java_path
+        .parent()?
+        .parent()?
+        .join("natives")
+        .join(format!("{os}-{arch}"));
+    dir.join(bridge).is_file().then_some(dir)
+}
+
+#[cfg(windows)]
+fn jpdfium_native_dir(java_path: &Path) -> Option<PathBuf> {
+    let bin_dir = java_path.parent()?;
+    bin_dir
+        .join("jpdfium.dll")
+        .is_file()
+        .then(|| bin_dir.to_path_buf())
+}
+
 // Find the Stirling-PDF JAR file
-fn find_stirling_jar(resource_dir: &PathBuf) -> Result<PathBuf, String> {
+fn find_stirling_jar(resource_dir: &Path) -> Result<PathBuf, String> {
     let libs_dir = resource_dir.join("libs");
     let mut jar_files: Vec<_> = std::fs::read_dir(&libs_dir)
         .map_err(|e| {
-            let error_msg = format!("Failed to read libs directory: {}. Make sure the JAR is copied to libs/", e);
+            let error_msg = format!(
+                "Failed to read libs directory: {}. Make sure the JAR is copied to libs/",
+                e
+            );
             add_log(error_msg.clone());
             error_msg
         })?
@@ -86,8 +144,12 @@ fn find_stirling_jar(resource_dir: &PathBuf) -> Result<PathBuf, String> {
         .filter(|entry| {
             let path = entry.path();
             // Match any .jar file containing "stirling-pdf" (case-insensitive)
-            path.extension().and_then(|s| s.to_str()).map(|ext| ext.eq_ignore_ascii_case("jar")).unwrap_or(false)
-                && path.file_name()
+            path.extension()
+                .and_then(|s| s.to_str())
+                .map(|ext| ext.eq_ignore_ascii_case("jar"))
+                .unwrap_or(false)
+                && path
+                    .file_name()
                     .and_then(|f| f.to_str())
                     .map(|name| name.to_ascii_lowercase().contains("stirling-pdf"))
                     .unwrap_or(false)
@@ -100,33 +162,124 @@ fn find_stirling_jar(resource_dir: &PathBuf) -> Result<PathBuf, String> {
         return Err(error_msg);
     }
 
-    // Sort by filename to get the latest version (case-insensitive)
+    // Sort by parsed version, newest first. A name sort would rank 3.9.0 above
+    // 3.10.0, launching an older backend than the one that shipped.
     jar_files.sort_by(|a, b| {
-        let name_a = a.file_name().to_string_lossy().to_ascii_lowercase();
-        let name_b = b.file_name().to_string_lossy().to_ascii_lowercase();
-        name_b.cmp(&name_a) // Reverse order to get latest first
+        let key_a = version_key(&a.file_name().to_string_lossy());
+        let key_b = version_key(&b.file_name().to_string_lossy());
+        key_b.cmp(&key_a)
     });
 
     let jar_path = jar_files[0].path();
-    add_log(format!("📋 Selected JAR: {:?}", jar_path.file_name().unwrap()));
+    add_log(format!(
+        "📋 Selected JAR: {:?}",
+        jar_path.file_name().unwrap()
+    ));
     Ok(jar_path)
 }
 
-// Normalize path to remove Windows UNC prefix
-fn normalize_path(path: &PathBuf) -> PathBuf {
-    if cfg!(windows) {
-        let path_str = path.to_string_lossy();
-        if path_str.starts_with(r"\\?\") {
-            PathBuf::from(&path_str[4..]) // Remove \\?\ prefix
-        } else {
-            path.clone()
-        }
-    } else {
-        path.clone()
-    }
+/// One component of a prerelease suffix. Recognized stages sort by maturity
+/// (snapshot < alpha < beta < milestone < rc) rather than alphabetically, so a
+/// development `SNAPSHOT` cannot outrank a release candidate. Unrecognized words
+/// stay text, and a bare stage sorts below the same stage with a number (`rc` <
+/// `rc1`) because a shorter token list precedes its own extension.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum PrereleaseToken {
+    Stage(u8),
+    Numeric(u64),
+    Text(String),
 }
 
-fn migrate_legacy_workspace(legacy_dir: &PathBuf, target_root: &PathBuf) -> std::io::Result<()> {
+/// Maturity rank for a known prerelease stage, or `None` to keep the word as
+/// text. Rankings ascend toward the release candidate so a validated build wins.
+fn stage_rank(word: &str) -> Option<u8> {
+    Some(match word {
+        "snapshot" | "dev" => 0,
+        "alpha" => 1,
+        "beta" => 2,
+        "milestone" => 3,
+        "rc" => 4,
+        _ => return None,
+    })
+}
+
+/// Split a prerelease suffix into ordered tokens, dropping separators so
+/// `rc.10` and `rc10` compare the same.
+fn prerelease_tokens(suffix: &str) -> Vec<PrereleaseToken> {
+    let mut tokens = Vec::new();
+    let mut chars = suffix.chars().peekable();
+    while let Some(&current) = chars.peek() {
+        if current.is_ascii_digit() {
+            let mut value: u64 = 0;
+            while let Some(&digit) = chars.peek() {
+                match digit.to_digit(10) {
+                    Some(d) => {
+                        value = value.saturating_mul(10).saturating_add(u64::from(d));
+                        chars.next();
+                    }
+                    None => break,
+                }
+            }
+            tokens.push(PrereleaseToken::Numeric(value));
+        } else if current.is_ascii_alphabetic() {
+            let mut text = String::new();
+            while let Some(&letter) = chars.peek() {
+                if letter.is_ascii_alphabetic() {
+                    text.push(letter.to_ascii_lowercase());
+                    chars.next();
+                } else {
+                    break;
+                }
+            }
+            match stage_rank(&text) {
+                Some(rank) => tokens.push(PrereleaseToken::Stage(rank)),
+                None => tokens.push(PrereleaseToken::Text(text)),
+            }
+        } else {
+            chars.next();
+        }
+    }
+    tokens
+}
+
+/// Ordering key for `stirling-pdf-<version>.jar`: the numeric release components,
+/// whether the version is a final release (1 for final release, 0 for prerelease),
+/// and the prerelease identifiers. Anything unparseable counts as zero so comparison never
+/// panics, while final releases sort above prereleases, and prereleases order by stage
+/// maturity (snapshot < alpha < beta < milestone < rc) then by stage number (rc2 < rc10).
+fn version_key(name: &str) -> (Vec<u64>, u8, Vec<PrereleaseToken>) {
+    let lower = name.to_ascii_lowercase();
+    let version = lower
+        .split_once("stirling-pdf-")
+        .map(|(_, rest)| rest)
+        .and_then(|rest| rest.strip_suffix(".jar"))
+        .unwrap_or(&lower);
+    let (release, suffix) = match version.split_once(['-', '_']) {
+        Some((release, suffix)) => (release, suffix),
+        None => (version, ""),
+    };
+    (
+        release
+            .split('.')
+            .map(|part| part.parse::<u64>().unwrap_or(0))
+            .collect(),
+        if suffix.is_empty() { 1 } else { 0 },
+        prerelease_tokens(suffix),
+    )
+}
+
+// Normalize path to remove Windows UNC prefix
+fn normalize_path(path: &Path) -> PathBuf {
+    if cfg!(windows) {
+        let path_str = path.to_string_lossy();
+        if let Some(stripped) = path_str.strip_prefix(r"\\?\") {
+            return PathBuf::from(stripped);
+        }
+    }
+    path.to_path_buf()
+}
+
+fn migrate_legacy_workspace(legacy_dir: &Path, target_root: &Path) -> std::io::Result<()> {
     for entry in std::fs::read_dir(legacy_dir)? {
         let entry = entry?;
         let file_type = entry.file_type()?;
@@ -165,8 +318,57 @@ fn copy_dir_recursive(src: &Path, dest: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Copies the OCR languages bundled with the app into the user's tessdata folder. Copied rather
+/// than referenced because Tesseract reads one folder, and languages the user adds go there too.
+/// Existing files are left alone so a user's own copy is never replaced, which is why each copy
+/// lands under a temporary name first: an interrupted copy must not leave a truncated model that
+/// would then be kept forever.
+fn seed_tessdata(bundled: &Path, tessdata_dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(bundled) else {
+        add_log(format!(
+            "⚠️ No bundled OCR languages in {}",
+            bundled.display()
+        ));
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("traineddata") {
+            continue;
+        }
+        let Some(name) = path.file_name() else {
+            continue;
+        };
+        let target = tessdata_dir.join(name);
+        if target.exists() {
+            continue;
+        }
+        let partial = target.with_extension("traineddata.part");
+        let copied =
+            std::fs::copy(&path, &partial).and_then(|_| std::fs::rename(&partial, &target));
+        match copied {
+            Ok(_) => add_log(format!(
+                "🔤 Installed bundled OCR language {}",
+                name.to_string_lossy()
+            )),
+            Err(e) => {
+                let _ = std::fs::remove_file(&partial);
+                add_log(format!(
+                    "⚠️ Could not install {}: {}",
+                    name.to_string_lossy(),
+                    e
+                ))
+            }
+        }
+    }
+}
+
 // Create, configure and run the Java command to run Stirling-PDF JAR
-fn run_stirling_pdf_jar(app: &tauri::AppHandle, java_path: &PathBuf, jar_path: &PathBuf) -> Result<(), String> {
+fn run_stirling_pdf_jar(
+    app: &tauri::AppHandle,
+    java_path: &PathBuf,
+    jar_path: &PathBuf,
+) -> Result<(), String> {
     // Get platform-specific application data directory for Tauri mode
     let app_data_dir = app_data_dir();
 
@@ -175,21 +377,36 @@ fn run_stirling_pdf_jar(app: &tauri::AppHandle, java_path: &PathBuf, jar_path: &
     let log_dir = app_data_dir.join("logs");
     let work_dir = app_data_dir.clone();
     let legacy_work_dir = app_data_dir.join("workspace");
+    // OCR languages live in a writable folder so they can be added after install.
+    let tessdata_dir = app_data_dir.join("tessdata");
 
     // Create all necessary directories
     std::fs::create_dir_all(&app_data_dir).ok();
     std::fs::create_dir_all(&log_dir).ok();
     std::fs::create_dir_all(&work_dir).ok();
     std::fs::create_dir_all(&config_dir).ok();
+    std::fs::create_dir_all(&tessdata_dir).ok();
+    match app.path().resource_dir() {
+        Ok(resource_dir) => seed_tessdata(&resource_dir.join("tessdata"), &tessdata_dir),
+        Err(e) => add_log(format!(
+            "⚠️ No resource directory, OCR languages not seeded: {}",
+            e
+        )),
+    }
 
     // Migrate legacy workspace content into the app data root before launch.
     if legacy_work_dir.exists() {
-        add_log(format!("📦 Migrating legacy workspace from {}", legacy_work_dir.display()));
+        add_log(format!(
+            "📦 Migrating legacy workspace from {}",
+            legacy_work_dir.display()
+        ));
         if let Err(err) = migrate_legacy_workspace(&legacy_work_dir, &app_data_dir) {
             add_log(format!("⚠️ Failed to migrate legacy workspace: {}", err));
         } else {
             match std::fs::remove_dir_all(&legacy_work_dir) {
-                Ok(_) => add_log("✅ Removed legacy workspace directory after migration".to_string()),
+                Ok(_) => {
+                    add_log("✅ Removed legacy workspace directory after migration".to_string())
+                }
                 Err(err) => add_log(format!("⚠️ Failed to remove legacy workspace: {}", err)),
             }
         }
@@ -199,22 +416,56 @@ fn run_stirling_pdf_jar(app: &tauri::AppHandle, java_path: &PathBuf, jar_path: &
     add_log(format!("📁 Log directory: {}", log_dir.display()));
     add_log(format!("📁 Working directory: {}", work_dir.display()));
     add_log(format!("📁 Config directory: {}", config_dir.display()));
+    add_log(format!(
+        "📁 OCR language directory: {}",
+        tessdata_dir.display()
+    ));
 
     // Define all Java options with Tauri-specific paths
     let log_path_option = format!("-Dlogging.file.path={}", log_dir.display());
 
-    let java_options = vec![
+    let mut java_options = vec![
         "-Xmx2g",
         "-DBROWSER_OPEN=false",
         "-DSTIRLING_PDF_TAURI_MODE=true",
         &log_path_option,
         "-Dlogging.file.name=stirling-pdf.log",
-        "-Dserver.port=0",  // Let OS assign an available port
-        "-Dsecurity.enableLogin=false",  // Disable login for desktop mode
-        "-Dsecurity.csrfDisabled=true",  // Disable CSRF for desktop mode
-        "-jar",
-        jar_path.to_str().unwrap(),
+        "-Dserver.port=0", // Let OS assign an available port
+        // No reverse proxy in front of the local sidecar, so don't trust forwarded headers.
+        // Stops a LAN caller spoofing X-Forwarded-For to defeat the desktop-only signing gate.
+        "-Dserver.forward-headers-strategy=none",
+        "-Dsecurity.enableLogin=false", // Disable login for desktop mode
+        "-Dsecurity.csrfDisabled=true", // Disable CSRF for desktop mode
     ];
+
+    // Enable the login agreement on local desktop installs when it has been provisioned.
+    if crate::commands::connection::login_agreement_enabled(app) {
+        java_options.push("-Dlegal.loginAgreement.enabled=true");
+    }
+
+    if crate::commands::connection::block_signed_pdf_edits(app) {
+        java_options.push("-Dsecurity.blockSignedPdfEdits=true");
+    }
+
+    let library_path_option = match jpdfium_native_dir(java_path) {
+        Some(dir) => {
+            add_log(format!("📚 JPDFium natives: {}", dir.display()));
+            (!cfg!(windows)).then(|| format!("-Djava.library.path={}", dir.display()))
+        }
+        None => {
+            add_log(
+                "⚠️ Bundled JPDFium natives not found; PDFium features will be unavailable"
+                    .to_string(),
+            );
+            None
+        }
+    };
+    if let Some(option) = &library_path_option {
+        java_options.push(option);
+    }
+
+    java_options.push("-jar");
+    java_options.push(jar_path.to_str().unwrap());
 
     // Log the equivalent command for external testing
     let java_command = format!(
@@ -252,27 +503,53 @@ fn run_stirling_pdf_jar(app: &tauri::AppHandle, java_path: &PathBuf, jar_path: &
         }
     }
 
+    // Sentinel for a graceful stop on every platform; signals are not portable.
+    // The name is per launch so a marker a previous session failed to clear can
+    // never stop this one; stale markers are swept here, before this launch
+    // owns one.
+    let shutdown_file = work_dir.join(format!(
+        ".backend-stop-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_millis())
+            .unwrap_or(0)
+    ));
+    sweep_stale_shutdown_files(&work_dir, &shutdown_file);
+    *BACKEND_SHUTDOWN_FILE.lock().unwrap() = Some(shutdown_file.clone());
+
     let sidecar_command = app
         .shell()
         .command(java_path.to_str().unwrap())
         .args(java_options)
-        .current_dir(&work_dir)  // Set working directory to writable location
+        .current_dir(&work_dir) // Set working directory to writable location
         .env("TAURI_PARENT_PID", std::process::id().to_string())
         .env("STIRLING_PDF_CONFIG_DIR", config_dir.to_str().unwrap())
         .env("STIRLING_PDF_LOG_DIR", log_dir.to_str().unwrap())
-        .env("STIRLING_PDF_WORK_DIR", work_dir.to_str().unwrap());
+        .env("STIRLING_PDF_WORK_DIR", work_dir.to_str().unwrap())
+        .env("TESSDATA_PREFIX", tessdata_dir.to_str().unwrap())
+        .env(
+            "STIRLING_PDF_SHUTDOWN_FILE",
+            shutdown_file.to_str().unwrap(),
+        );
+    // TESSDATA_PREFIX now points at the app's own folder; the user's original setting is
+    // passed on so the backend can copy languages from a Tesseract they installed themselves.
+    let sidecar_command = match std::env::var("TESSDATA_PREFIX") {
+        Ok(system) if !system.is_empty() && Path::new(&system) != tessdata_dir.as_path() => {
+            sidecar_command.env("STIRLING_PDF_SYSTEM_TESSDATA", system)
+        }
+        _ => sidecar_command,
+    };
 
     add_log("⚙️ Starting backend with bundled JRE...".to_string());
 
-    let (rx, child) = sidecar_command
-        .spawn()
-        .map_err(|e| {
-            let error_msg = format!("❌ Failed to spawn sidecar: {}", e);
-            add_log(error_msg.clone());
-            error_msg
-        })?;
+    let (rx, child) = sidecar_command.spawn().map_err(|e| {
+        let error_msg = format!("❌ Failed to spawn sidecar: {}", e);
+        add_log(error_msg.clone());
+        error_msg
+    })?;
 
-    // Store the process handle
+    BACKEND_EXITED.store(false, Ordering::Release);
     {
         let mut process_guard = BACKEND_PROCESS.lock().unwrap();
         *process_guard = Some(child);
@@ -287,7 +564,9 @@ fn run_stirling_pdf_jar(app: &tauri::AppHandle, java_path: &PathBuf, jar_path: &
 }
 
 // Monitor backend output in a separate task
-fn monitor_backend_output(mut rx: tauri::async_runtime::Receiver<tauri_plugin_shell::process::CommandEvent>) {
+fn monitor_backend_output(
+    mut rx: tauri::async_runtime::Receiver<tauri_plugin_shell::process::CommandEvent>,
+) {
     tokio::spawn(async move {
         let mut _startup_detected = false;
         let mut error_count = 0;
@@ -304,11 +583,11 @@ fn monitor_backend_output(mut rx: tauri::async_runtime::Receiver<tauri_plugin_sh
                     // Format: "Stirling-PDF running on port: PORT"
                     if output_str.contains("running on port:") {
                         _startup_detected = true;
-                        if let Some(port) = extract_port_from_running_log(&output_str) {
+                        if let Some(port) = extract_port_from_running_log(output_str) {
                             let mut port_guard = BACKEND_PORT.lock().unwrap();
                             *port_guard = Some(port);
                             add_log(format!("🎉 Backend started on port: {}", port));
-                            add_log(format!("🔌 Navigate to: http://localhost:{}/", port));
+                            add_log(format!("🔌 Navigate to: http://127.0.0.1:{}/", port));
                         }
                     }
 
@@ -324,14 +603,20 @@ fn monitor_backend_output(mut rx: tauri::async_runtime::Receiver<tauri_plugin_sh
                     add_log(format!("📥 Backend Error: {}", output_str));
 
                     // Look for error indicators
-                    if output_str.contains("ERROR") || output_str.contains("Exception") || output_str.contains("FATAL") {
+                    if output_str.contains("ERROR")
+                        || output_str.contains("Exception")
+                        || output_str.contains("FATAL")
+                    {
                         error_count += 1;
                         add_log(format!("⚠️ Backend error #{}: {}", error_count, output_str));
                     }
 
                     // Look for specific common issues
                     if output_str.contains("Address already in use") {
-                        add_log("🚨 CRITICAL: Port 8080 is already in use by another process!".to_string());
+                        add_log(
+                            "🚨 CRITICAL: Port 8080 is already in use by another process!"
+                                .to_string(),
+                        );
                     }
                     if output_str.contains("java.lang.ClassNotFoundException") {
                         add_log("🚨 CRITICAL: Missing Java dependencies!".to_string());
@@ -344,7 +629,10 @@ fn monitor_backend_output(mut rx: tauri::async_runtime::Receiver<tauri_plugin_sh
                     add_log(format!("❌ Backend process error: {}", error));
                 }
                 tauri_plugin_shell::process::CommandEvent::Terminated(payload) => {
-                    add_log(format!("💀 Backend terminated with code: {:?}", payload.code));
+                    add_log(format!(
+                        "💀 Backend terminated with code: {:?}",
+                        payload.code
+                    ));
                     if let Some(code) = payload.code {
                         match code {
                             0 => println!("✅ Process terminated normally"),
@@ -357,7 +645,7 @@ fn monitor_backend_output(mut rx: tauri::async_runtime::Receiver<tauri_plugin_sh
                             _ => println!("❌ Process terminated with code: {}", code),
                         }
                     }
-                    // Clear the stored process handle
+                    BACKEND_EXITED.store(true, Ordering::Release);
                     let mut process_guard = BACKEND_PROCESS.lock().unwrap();
                     *process_guard = None;
                 }
@@ -368,7 +656,10 @@ fn monitor_backend_output(mut rx: tauri::async_runtime::Receiver<tauri_plugin_sh
         }
 
         if error_count > 0 {
-            println!("⚠️ Backend process ended with {} errors detected", error_count);
+            println!(
+                "⚠️ Backend process ended with {} errors detected",
+                error_count
+            );
         }
     });
 }
@@ -379,7 +670,9 @@ pub async fn start_backend(
     app: tauri::AppHandle,
     connection_state: tauri::State<'_, AppConnectionState>,
 ) -> Result<String, String> {
-    add_log("🚀 start_backend() called - Attempting to start backend with bundled JRE...".to_string());
+    add_log(
+        "🚀 start_backend() called - Attempting to start backend with bundled JRE...".to_string(),
+    );
 
     // Check connection mode
     let mode = {
@@ -397,6 +690,9 @@ pub async fn start_backend(
         }
         ConnectionMode::SelfHosted => {
             add_log("🌐 Running in Self-Hosted mode - starting local backend (for hybrid execution support)".to_string());
+        }
+        ConnectionMode::Local => {
+            add_log("💻 Running in Local-only mode - starting local backend".to_string());
         }
     }
 
@@ -416,16 +712,10 @@ pub async fn start_backend(
     add_log(format!("🔍 Resource directory: {:?}", resource_dir));
 
     // Find the bundled JRE
-    let java_executable = find_bundled_jre(&resource_dir).map_err(|e| {
-        reset_starting_flag();
-        e
-    })?;
+    let java_executable = find_bundled_jre(&resource_dir).inspect_err(|_| reset_starting_flag())?;
 
     // Find the Stirling-PDF JAR
-    let jar_path = find_stirling_jar(&resource_dir).map_err(|e| {
-        reset_starting_flag();
-        e
-    })?;
+    let jar_path = find_stirling_jar(&resource_dir).inspect_err(|_| reset_starting_flag())?;
 
     // Normalize the paths to remove Windows UNC prefix
     let normalized_java_path = normalize_path(&java_executable);
@@ -433,13 +723,14 @@ pub async fn start_backend(
 
     add_log(format!("📦 Found JAR file: {:?}", jar_path));
     add_log(format!("📦 Normalized JAR path: {:?}", normalized_jar_path));
-    add_log(format!("📦 Normalized Java path: {:?}", normalized_java_path));
+    add_log(format!(
+        "📦 Normalized Java path: {:?}",
+        normalized_java_path
+    ));
 
     // Create and start the Java command
-    run_stirling_pdf_jar(&app, &normalized_java_path, &normalized_jar_path).map_err(|e| {
-        reset_starting_flag();
-        e
-    })?;
+    run_stirling_pdf_jar(&app, &normalized_java_path, &normalized_jar_path)
+        .inspect_err(|_| reset_starting_flag())?;
 
     // Reset the starting flag since startup is complete
     reset_starting_flag();
@@ -455,21 +746,204 @@ pub fn get_backend_port() -> Option<u16> {
     *port_guard
 }
 
-// Cleanup function to stop backend on app exit
+// Stop the backend on app exit: request a graceful Spring shutdown, then force.
 pub fn cleanup_backend() {
-    let mut process_guard = BACKEND_PROCESS.lock().unwrap();
-    if let Some(child) = process_guard.take() {
-        let pid = child.pid();
-        add_log(format!("🧹 App shutting down, cleaning up backend process (PID: {})", pid));
+    let child = BACKEND_PROCESS.lock().unwrap().take();
+    let Some(child) = child else { return };
+    let pid = child.pid();
+    add_log(format!(
+        "App shutting down, stopping backend (PID: {})",
+        pid
+    ));
 
-        match child.kill() {
-            Ok(_) => {
-                add_log(format!("✅ Backend process (PID: {}) terminated during cleanup", pid));
-            }
-            Err(e) => {
-                add_log(format!("❌ Failed to terminate backend process during cleanup: {}", e));
-                println!("❌ Failed to terminate backend process during cleanup: {}", e);
-            }
+    if let Some(path) = BACKEND_SHUTDOWN_FILE.lock().unwrap().clone() {
+        if let Err(e) = std::fs::write(&path, b"stop") {
+            add_log(format!("Could not write shutdown file: {}", e));
         }
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !BACKEND_EXITED.load(Ordering::Acquire) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    if BACKEND_EXITED.load(Ordering::Acquire) {
+        add_log(format!("Backend (PID: {}) stopped gracefully", pid));
+    } else {
+        add_log(format!(
+            "Backend (PID: {}) did not stop in time, killing",
+            pid
+        ));
+        let _ = child.kill();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{find_stirling_jar, version_key};
+
+    #[test]
+    fn version_key_orders_numerically_not_lexically() {
+        let mut names = [
+            "stirling-pdf-2.9.0.jar",
+            "stirling-pdf-3.9.0.jar",
+            "stirling-pdf-3.10.0.jar",
+            "stirling-pdf-2.14.2.jar",
+        ];
+        names.sort_by_key(|name| std::cmp::Reverse(version_key(name)));
+        assert_eq!(
+            names,
+            [
+                "stirling-pdf-3.10.0.jar",
+                "stirling-pdf-3.9.0.jar",
+                "stirling-pdf-2.14.2.jar",
+                "stirling-pdf-2.9.0.jar",
+            ]
+        );
+    }
+
+    #[test]
+    fn version_key_ranks_prereleases_below_the_release() {
+        assert!(
+            version_key("stirling-pdf-3.0.0-SNAPSHOT.jar") < version_key("stirling-pdf-3.0.0.jar")
+        );
+        assert!(version_key("stirling-pdf-3.0.0-rc1.jar") < version_key("stirling-pdf-3.0.0.jar"));
+        assert!(
+            version_key("stirling-pdf-3.0.0-rc1.jar") < version_key("stirling-pdf-3.0.0-rc2.jar")
+        );
+
+        let mut names = [
+            "stirling-pdf-3.0.0-rc1.jar",
+            "stirling-pdf-3.0.0.jar",
+            "stirling-pdf-3.0.0-rc2.jar",
+            "stirling-pdf-2.14.3.jar",
+        ];
+        names.sort_by_key(|name| std::cmp::Reverse(version_key(name)));
+        assert_eq!(
+            names,
+            [
+                "stirling-pdf-3.0.0.jar",
+                "stirling-pdf-3.0.0-rc2.jar",
+                "stirling-pdf-3.0.0-rc1.jar",
+                "stirling-pdf-2.14.3.jar",
+            ]
+        );
+    }
+
+    #[test]
+    fn version_key_orders_prerelease_numbers_numerically() {
+        assert!(
+            version_key("stirling-pdf-3.0.0-rc2.jar") < version_key("stirling-pdf-3.0.0-rc10.jar")
+        );
+
+        let mut names = [
+            "stirling-pdf-3.0.0-rc10.jar",
+            "stirling-pdf-3.0.0-rc2.jar",
+            "stirling-pdf-3.0.0-rc1.jar",
+        ];
+        names.sort_by_key(|name| std::cmp::Reverse(version_key(name)));
+        assert_eq!(
+            names,
+            [
+                "stirling-pdf-3.0.0-rc10.jar",
+                "stirling-pdf-3.0.0-rc2.jar",
+                "stirling-pdf-3.0.0-rc1.jar",
+            ]
+        );
+    }
+
+    #[test]
+    fn version_key_tolerates_non_numeric_versions() {
+        let key = version_key("not-a-version.jar");
+        assert_eq!(key.0, vec![0]);
+        assert_eq!(key.1, 0);
+        assert_eq!(version_key("stirling-pdf-3.0.0.jar").1, 1);
+    }
+
+    #[test]
+    fn version_key_parses_the_token_anywhere_in_the_name() {
+        // find_stirling_jar accepts any name containing "stirling-pdf", so a
+        // prefixed build must still yield a real version rather than 0.
+        assert!(
+            version_key("stirling-pdf-3.9.0.jar") < version_key("vendor-stirling-pdf-3.10.0.jar")
+        );
+
+        let mut names = ["vendor-stirling-pdf-3.10.0.jar", "stirling-pdf-3.9.0.jar"];
+        names.sort_by_key(|name| std::cmp::Reverse(version_key(name)));
+        assert_eq!(
+            names,
+            ["vendor-stirling-pdf-3.10.0.jar", "stirling-pdf-3.9.0.jar"]
+        );
+    }
+
+    #[test]
+    fn version_key_ranks_snapshot_below_release_candidates() {
+        // A development SNAPSHOT must never outrank a validated release candidate.
+        assert!(
+            version_key("stirling-pdf-3.0.0-SNAPSHOT.jar")
+                < version_key("stirling-pdf-3.0.0-rc1.jar")
+        );
+        assert!(
+            version_key("stirling-pdf-3.0.0-alpha1.jar")
+                < version_key("stirling-pdf-3.0.0-beta1.jar")
+        );
+        assert!(
+            version_key("stirling-pdf-3.0.0-beta1.jar") < version_key("stirling-pdf-3.0.0-rc1.jar")
+        );
+
+        let mut names = [
+            "stirling-pdf-3.0.0-SNAPSHOT.jar",
+            "stirling-pdf-3.0.0-rc1.jar",
+            "stirling-pdf-3.0.0.jar",
+        ];
+        names.sort_by_key(|name| std::cmp::Reverse(version_key(name)));
+        assert_eq!(
+            names,
+            [
+                "stirling-pdf-3.0.0.jar",
+                "stirling-pdf-3.0.0-rc1.jar",
+                "stirling-pdf-3.0.0-SNAPSHOT.jar",
+            ]
+        );
+    }
+
+    #[test]
+    fn find_stirling_jar_prefers_release_candidate_over_snapshot() {
+        let dir = std::env::temp_dir().join(format!("stirling-jar-select-{}", std::process::id()));
+        let libs = dir.join("libs");
+        std::fs::create_dir_all(&libs).unwrap();
+        std::fs::write(libs.join("stirling-pdf-3.0.0-SNAPSHOT.jar"), b"").unwrap();
+        std::fs::write(libs.join("stirling-pdf-3.0.0-rc1.jar"), b"").unwrap();
+
+        let selected = find_stirling_jar(&dir).unwrap();
+
+        assert_eq!(selected.file_name().unwrap(), "stirling-pdf-3.0.0-rc1.jar");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn jpdfium_native_dir_resolves_the_host_platform_inside_the_jre() {
+        let jre =
+            std::env::temp_dir().join(format!("stirling-jpdfium-natives-{}", std::process::id()));
+        let java = jre.join("bin").join("java");
+        assert_eq!(super::jpdfium_native_dir(&java), None);
+
+        let arch = if cfg!(target_arch = "aarch64") {
+            "arm64"
+        } else {
+            "x64"
+        };
+        let (os, bridge) = if cfg!(target_os = "macos") {
+            ("darwin", "libjpdfium.dylib")
+        } else {
+            ("linux", "libjpdfium.so")
+        };
+        let natives = jre.join("natives").join(format!("{os}-{arch}"));
+        std::fs::create_dir_all(&natives).unwrap();
+        std::fs::write(natives.join(bridge), b"").unwrap();
+
+        assert_eq!(super::jpdfium_native_dir(&java), Some(natives));
+        let _ = std::fs::remove_dir_all(&jre);
     }
 }

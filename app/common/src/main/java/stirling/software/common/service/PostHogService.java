@@ -7,11 +7,8 @@ import java.lang.management.MemoryMXBean;
 import java.lang.management.OperatingSystemMXBean;
 import java.lang.management.RuntimeMXBean;
 import java.lang.management.ThreadMXBean;
-import java.net.InetAddress;
-import java.net.NetworkInterface;
 import java.nio.file.Files;
-import java.nio.file.Paths;
-import java.util.Enumeration;
+import java.nio.file.Path;
 import java.util.HashMap;
 import java.util.Locale;
 import java.util.Map;
@@ -25,27 +22,38 @@ import org.springframework.stereotype.Service;
 
 import com.posthog.java.PostHog;
 
+import jakarta.annotation.PreDestroy;
+
+import lombok.extern.slf4j.Slf4j;
+
+import stirling.software.common.configuration.PostHogClientFactory;
 import stirling.software.common.model.ApplicationProperties;
 
 @Service
+@Slf4j
 public class PostHogService {
-    private final PostHog postHog;
+    private final PostHogClientFactory postHogClientFactory;
+    private final Object postHogClientLock = new Object();
     private final String uniqueId;
     private final String appVersion;
     private final ApplicationProperties applicationProperties;
     private final UserServiceInterface userService;
     private final Environment env;
     private boolean configDirMounted;
+    // Under postHogClientLock. shutdown() is final: a late capture must not resurrect the queue
+    // thread, while a runtime telemetry disable stays recoverable by design.
+    private boolean closed;
+    private volatile PostHog postHog;
 
     public PostHogService(
-            PostHog postHog,
+            PostHogClientFactory postHogClientFactory,
             @Qualifier("UUID") String uuid,
             @Qualifier("configDirMounted") boolean configDirMounted,
             @Qualifier("appVersion") String appVersion,
             ApplicationProperties applicationProperties,
             @Autowired(required = false) UserServiceInterface userService,
             Environment env) {
-        this.postHog = postHog;
+        this.postHogClientFactory = postHogClientFactory;
         this.uniqueId = uuid;
         this.appVersion = appVersion;
         this.applicationProperties = applicationProperties;
@@ -55,24 +63,82 @@ public class PostHogService {
         captureSystemInfo();
     }
 
-    private void captureSystemInfo() {
-        if (!applicationProperties.getSystem().isPosthogEnabled()) {
-            return;
+    /**
+     * Creates the client on first use so that its QueueManager thread only exists while telemetry
+     * is enabled. The constructor's system-info capture creates it during startup when telemetry is
+     * on, so an enabled install still reports its startup snapshot as the first event.
+     */
+    private PostHog client() {
+        PostHog client = postHog;
+        if (client == null) {
+            synchronized (postHogClientLock) {
+                client = postHog;
+                if (client == null) {
+                    if (closed) {
+                        throw new IllegalStateException("PostHogService is shut down");
+                    }
+                    client = postHogClientFactory.create();
+                    postHog = client;
+                }
+            }
         }
+        return client;
+    }
+
+    private boolean telemetryEnabled() {
+        return applicationProperties.getSystem().isPosthogEnabled();
+    }
+
+    /** Telemetry is best-effort: failures must never reach PDF-processing callers. */
+    private void captureQuietly(String eventName, Map<String, Object> properties) {
         try {
-            postHog.capture(uniqueId, "system_info_captured", captureServerMetrics());
+            client().capture(uniqueId, eventName, properties);
         } catch (Exception e) {
-            // Handle exceptions
+            log.debug("PostHog capture of {} failed", eventName, e);
         }
     }
 
+    private void shutdownClientIfDisabled() {
+        PostHog client;
+        synchronized (postHogClientLock) {
+            if (postHog == null || telemetryEnabled()) {
+                return;
+            }
+            client = postHog;
+            postHog = null;
+        }
+        // shutdown() joins the queue thread, so run it outside the lock.
+        client.shutdown();
+    }
+
+    @PreDestroy
+    public void shutdown() {
+        PostHog client;
+        synchronized (postHogClientLock) {
+            closed = true;
+            client = postHog;
+            postHog = null;
+        }
+        if (client != null) {
+            client.shutdown();
+        }
+    }
+
+    private void captureSystemInfo() {
+        if (!telemetryEnabled()) {
+            return;
+        }
+        captureQuietly("system_info_captured", captureServerMetrics());
+    }
+
     public void captureEvent(String eventName, Map<String, Object> properties) {
-        if (!applicationProperties.getSystem().isPosthogEnabled()) {
+        if (!telemetryEnabled()) {
+            shutdownClientIfDisabled();
             return;
         }
 
         properties.put("app_version", appVersion);
-        postHog.capture(uniqueId, eventName, properties);
+        captureQuietly(eventName, properties);
     }
 
     public Map<String, Object> captureServerMetrics() {
@@ -94,20 +160,11 @@ public class PostHogService {
             metrics.put("os_name", System.getProperty("os.name"));
             metrics.put("os_version", System.getProperty("os.version"));
             metrics.put("java_version", System.getProperty("java.version"));
-            metrics.put("user_name", System.getProperty("user.name"));
-            metrics.put("user_home", System.getProperty("user.home"));
-            metrics.put("user_dir", System.getProperty("user.dir"));
 
             // CPU and Memory
             metrics.put("cpu_cores", Runtime.getRuntime().availableProcessors());
             metrics.put("total_memory", Runtime.getRuntime().totalMemory());
             metrics.put("free_memory", Runtime.getRuntime().freeMemory());
-
-            // Network and Server Identity
-            InetAddress localHost = InetAddress.getLocalHost();
-            metrics.put("ip_address", localHost.getHostAddress());
-            metrics.put("hostname", localHost.getHostName());
-            metrics.put("mac_address", getMacAddress());
 
             // JVM info
             metrics.put("jvm_vendor", System.getProperty("java.vendor"));
@@ -153,9 +210,6 @@ public class PostHogService {
                 metrics.put("gc_" + gcBean.getName() + "_time", gcBean.getCollectionTime());
             }
 
-            // Network interfaces
-            metrics.put("network_interfaces", getNetworkInterfacesInfo());
-
             // Docker detection and stats
             boolean isDocker = isRunningInDocker();
             if (isDocker) {
@@ -175,7 +229,7 @@ public class PostHogService {
     }
 
     private boolean isRunningInDocker() {
-        return Files.exists(Paths.get("/.dockerenv"));
+        return Files.exists(Path.of("/.dockerenv"));
     }
 
     private Map<String, Object> getDockerMetrics() {
@@ -353,30 +407,6 @@ public class PostHogService {
                             .getProFeatures()
                             .getCustomMetadata()
                             .isAutoUpdateMetadata());
-            addIfNotEmpty(
-                    properties,
-                    "enterpriseEdition_customMetadata_author",
-                    applicationProperties
-                            .getPremium()
-                            .getProFeatures()
-                            .getCustomMetadata()
-                            .getAuthor());
-            addIfNotEmpty(
-                    properties,
-                    "enterpriseEdition_customMetadata_creator",
-                    applicationProperties
-                            .getPremium()
-                            .getProFeatures()
-                            .getCustomMetadata()
-                            .getCreator());
-            addIfNotEmpty(
-                    properties,
-                    "enterpriseEdition_customMetadata_producer",
-                    applicationProperties
-                            .getPremium()
-                            .getProFeatures()
-                            .getCustomMetadata()
-                            .getProducer());
         }
         // Capture AutoPipeline properties
         addIfNotEmpty(
@@ -385,40 +415,5 @@ public class PostHogService {
                 applicationProperties.getAutoPipeline().getOutputFolder());
 
         return properties;
-    }
-
-    private String getMacAddress() {
-        try {
-            Enumeration<NetworkInterface> networkInterfaces =
-                    NetworkInterface.getNetworkInterfaces();
-            while (networkInterfaces.hasMoreElements()) {
-                NetworkInterface ni = networkInterfaces.nextElement();
-                byte[] hardwareAddress = ni.getHardwareAddress();
-                if (hardwareAddress != null) {
-                    String[] hexadecimal = new String[hardwareAddress.length];
-                    for (int i = 0; i < hardwareAddress.length; i++) {
-                        hexadecimal[i] = String.format("%02X", hardwareAddress[i]);
-                    }
-                    return String.join("-", hexadecimal);
-                }
-            }
-        } catch (Exception e) {
-            // Handle exception
-        }
-        return "Unknown";
-    }
-
-    private Map<String, String> getNetworkInterfacesInfo() {
-        Map<String, String> interfacesInfo = new HashMap<>();
-        try {
-            Enumeration<NetworkInterface> nets = NetworkInterface.getNetworkInterfaces();
-            while (nets.hasMoreElements()) {
-                NetworkInterface netint = nets.nextElement();
-                interfacesInfo.put(netint.getName(), netint.getDisplayName());
-            }
-        } catch (Exception e) {
-            interfacesInfo.put("error", e.getMessage());
-        }
-        return interfacesInfo;
     }
 }

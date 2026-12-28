@@ -5,7 +5,9 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Date;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.ConcurrentHashMap;
 
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.security.core.session.SessionInformation;
@@ -17,19 +19,81 @@ import org.springframework.stereotype.Component;
 import jakarta.transaction.Transactional;
 
 import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
 
 import stirling.software.proprietary.security.database.repository.SessionRepository;
 import stirling.software.proprietary.security.model.SessionEntity;
+import stirling.software.proprietary.security.model.User;
 import stirling.software.proprietary.security.saml2.CustomSaml2AuthenticatedPrincipal;
 
+/**
+ * Owns the {@code sessions} table, which backs the admin roster's last-active and active-user
+ * figures. Sign-in is a stateless JWT, so no servlet session ever registers here: each user's
+ * activity is one row written by {@link #recordActivity(User)}.
+ */
+@Slf4j
 @Component
 @RequiredArgsConstructor
 public class SessionPersistentRegistry implements SessionRegistry {
 
+    static final String ACTIVITY_SESSION_PREFIX = "activity:";
+
+    // Keep well under the session timeout, or an active user expires between writes.
+    static final Duration ACTIVITY_WRITE_INTERVAL = Duration.ofMinutes(5);
+
     private final SessionRepository sessionRepository;
+
+    private final Map<Long, Instant> lastActivityWrite = new ConcurrentHashMap<>();
 
     @Value("${server.servlet.session.timeout:30m}")
     private Duration defaultMaxInactiveInterval;
+
+    /**
+     * Stamps the user's last activity, writing at most once per {@link #ACTIVITY_WRITE_INTERVAL}
+     * per user on this instance. Never throws: a failed write only leaves the roster stale.
+     */
+    public void recordActivity(User user) {
+        if (user == null || user.getId() == null || user.getUsername() == null) {
+            return;
+        }
+        Instant now = Instant.now();
+        Instant previous = lastActivityWrite.get(user.getId());
+        if (previous != null && previous.plus(ACTIVITY_WRITE_INTERVAL).isAfter(now)) {
+            return;
+        }
+        // Only the thread that swaps the stamp writes, so parallel requests cost one write.
+        boolean claimed =
+                previous == null
+                        ? lastActivityWrite.putIfAbsent(user.getId(), now) == null
+                        : lastActivityWrite.replace(user.getId(), previous, now);
+        if (!claimed) {
+            return;
+        }
+        SessionEntity activity = new SessionEntity();
+        // Keyed by id, not name, so a rename keeps the row and a long username still fits.
+        activity.setSessionId(ACTIVITY_SESSION_PREFIX + user.getId());
+        activity.setPrincipalName(user.getUsername());
+        activity.setLastRequest(now);
+        activity.setExpired(false);
+        try {
+            sessionRepository.save(activity); // assigned id, so save merges: insert or update
+        } catch (RuntimeException e) {
+            log.warn(
+                    "Could not record activity for user {}: {}",
+                    user.getUsername(),
+                    e.getMessage());
+        }
+    }
+
+    /** Points the user's session rows at their new username so last-active survives a rename. */
+    public void renamePrincipal(String previousUsername, String newUsername) {
+        sessionRepository.renamePrincipal(previousUsername, newUsername);
+    }
+
+    /** Drops every session row for the principal, so a reused username starts with no history. */
+    public void removeAllSessions(String principalName) {
+        sessionRepository.deleteByPrincipalName(principalName);
+    }
 
     @Override
     public List<Object> getAllPrincipals() {
@@ -47,14 +111,13 @@ public class SessionPersistentRegistry implements SessionRegistry {
         List<SessionInformation> sessionInformations = new ArrayList<>();
         String principalName = null;
 
-        if (principal instanceof UserDetails detailsUser) {
-            principalName = detailsUser.getUsername();
-        } else if (principal instanceof OAuth2User oAuth2User) {
-            principalName = oAuth2User.getName();
-        } else if (principal instanceof CustomSaml2AuthenticatedPrincipal saml2User) {
-            principalName = saml2User.name();
-        } else if (principal instanceof String stringUser) {
-            principalName = stringUser;
+        switch (principal) {
+            case null -> {}
+            case UserDetails detailsUser -> principalName = detailsUser.getUsername();
+            case OAuth2User oAuth2User -> principalName = oAuth2User.getName();
+            case CustomSaml2AuthenticatedPrincipal saml2User -> principalName = saml2User.name();
+            case String stringUser -> principalName = stringUser;
+            default -> {}
         }
 
         if (principalName != null) {
@@ -78,14 +141,13 @@ public class SessionPersistentRegistry implements SessionRegistry {
     public void registerNewSession(String sessionId, Object principal) {
         String principalName = null;
 
-        if (principal instanceof UserDetails detailsUser) {
-            principalName = detailsUser.getUsername();
-        } else if (principal instanceof OAuth2User oAuth2User) {
-            principalName = oAuth2User.getName();
-        } else if (principal instanceof CustomSaml2AuthenticatedPrincipal saml2User) {
-            principalName = saml2User.name();
-        } else if (principal instanceof String stringUser) {
-            principalName = stringUser;
+        switch (principal) {
+            case null -> {}
+            case UserDetails detailsUser -> principalName = detailsUser.getUsername();
+            case OAuth2User oAuth2User -> principalName = oAuth2User.getName();
+            case CustomSaml2AuthenticatedPrincipal saml2User -> principalName = saml2User.name();
+            case String stringUser -> principalName = stringUser;
+            default -> {}
         }
 
         if (principalName != null) {
@@ -146,6 +208,20 @@ public class SessionPersistentRegistry implements SessionRegistry {
         return sessionRepository.findAll();
     }
 
+    // Flag every session idle past the timeout.
+    public int expireStaleSessions() {
+        return sessionRepository.expireOlderThan(Instant.now().minus(defaultMaxInactiveInterval));
+    }
+
+    /**
+     * Purges sessions expired longer than the retention window. Activity rows are kept, as they are
+     * the only record of when a user was last seen and number one per user.
+     */
+    public int purgeExpiredSessions(Duration retention) {
+        return sessionRepository.deleteExpiredOlderThan(
+                Instant.now().minus(retention), ACTIVITY_SESSION_PREFIX + "%");
+    }
+
     // Mark a session as expired
     public void expireSession(String sessionId) {
         Optional<SessionEntity> sessionEntityOpt = sessionRepository.findById(sessionId);
@@ -183,6 +259,6 @@ public class SessionPersistentRegistry implements SessionRegistry {
         allSessions.sort((s1, s2) -> s2.getLastRequest().compareTo(s1.getLastRequest()));
 
         // The first session in the list is the latest session for the given principal name
-        return Optional.of(allSessions.get(0));
+        return Optional.of(allSessions.getFirst());
     }
 }

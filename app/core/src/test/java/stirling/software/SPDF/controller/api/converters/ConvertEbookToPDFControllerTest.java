@@ -1,11 +1,16 @@
 package stirling.software.SPDF.controller.api.converters;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.lenient;
+import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 import java.io.File;
@@ -14,11 +19,12 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Comparator;
-import java.util.List;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Stream;
 
 import org.apache.pdfbox.pdmodel.PDDocument;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.ArgumentCaptor;
@@ -27,18 +33,21 @@ import org.mockito.Mock;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.core.io.ByteArrayResource;
+import org.springframework.core.io.Resource;
 import org.springframework.http.ResponseEntity;
 import org.springframework.mock.web.MockMultipartFile;
 
 import stirling.software.SPDF.config.EndpointConfiguration;
 import stirling.software.SPDF.model.api.converters.ConvertEbookToPdfRequest;
+import stirling.software.SPDF.service.OfficeToPdfService;
 import stirling.software.common.service.CustomPDFDocumentFactory;
 import stirling.software.common.util.GeneralUtils;
-import stirling.software.common.util.ProcessExecutor;
-import stirling.software.common.util.ProcessExecutor.ProcessExecutorResult;
-import stirling.software.common.util.ProcessExecutor.Processes;
+import stirling.software.common.util.OfficeDocumentSanitizer;
+import stirling.software.common.util.TempFile;
 import stirling.software.common.util.TempFileManager;
 import stirling.software.common.util.WebResponseUtils;
+import stirling.software.officeconvert.topdf.OfficeToPdf;
 
 @ExtendWith(MockitoExtension.class)
 class ConvertEbookToPDFControllerTest {
@@ -46,221 +55,182 @@ class ConvertEbookToPDFControllerTest {
     @Mock private CustomPDFDocumentFactory pdfDocumentFactory;
     @Mock private TempFileManager tempFileManager;
     @Mock private EndpointConfiguration endpointConfiguration;
+    @Mock private OfficeDocumentSanitizer officeDocumentSanitizer;
+    @Mock private OfficeToPdfService officeToPdfService;
 
     @InjectMocks private ConvertEbookToPDFController controller;
 
-    @Test
-    void convertEbookToPdf_buildsCalibreCommandAndCleansUp() throws Exception {
-        when(endpointConfiguration.isGroupEnabled("Calibre")).thenReturn(true);
+    private Path workingDir;
 
-        MockMultipartFile ebookFile =
-                new MockMultipartFile(
-                        "fileInput", "ebook.epub", "application/epub+zip", "content".getBytes());
+    @BeforeEach
+    void setUp() throws Exception {
+        workingDir = Files.createTempDirectory("ebook-convert-test-");
+        lenient().when(tempFileManager.createTempDirectory()).thenReturn(workingDir);
+        lenient().when(officeToPdfService.options()).thenReturn(OfficeToPdf.Options.defaults());
+        lenient()
+                .when(tempFileManager.createManagedTempFile(anyString()))
+                .thenAnswer(
+                        inv -> {
+                            File f =
+                                    Files.createTempFile("test", inv.<String>getArgument(0))
+                                            .toFile();
+                            TempFile tf = mock(TempFile.class);
+                            lenient().when(tf.getFile()).thenReturn(f);
+                            lenient().when(tf.getPath()).thenReturn(f.toPath());
+                            return tf;
+                        });
+    }
 
-        ConvertEbookToPdfRequest request = new ConvertEbookToPdfRequest();
-        request.setFileInput(ebookFile);
-        request.setEmbedAllFonts(true);
-        request.setIncludeTableOfContents(true);
-        request.setIncludePageNumbers(true);
+    @AfterEach
+    void tearDown() throws IOException {
+        deleteRecursively(workingDir);
+    }
 
-        Path workingDir = Files.createTempDirectory("ebook-convert-test-");
-        when(tempFileManager.createTempDirectory()).thenReturn(workingDir);
-
-        AtomicReference<Path> deletedDir = new AtomicReference<>();
+    private void converterWritesPdf() throws IOException {
         Mockito.doAnswer(
-                        invocation -> {
-                            Path dir = invocation.getArgument(0);
-                            deletedDir.set(dir);
-                            if (Files.exists(dir)) {
-                                try (Stream<Path> paths = Files.walk(dir)) {
-                                    paths.sorted(Comparator.reverseOrder())
-                                            .forEach(
-                                                    path -> {
-                                                        try {
-                                                            Files.deleteIfExists(path);
-                                                        } catch (IOException ignored) {
-                                                        }
-                                                    });
-                                }
-                            }
+                        inv -> {
+                            Files.writeString(inv.getArgument(1), "pdf");
                             return null;
                         })
-                .when(tempFileManager)
-                .deleteTempDirectory(any(Path.class));
+                .when(officeToPdfService)
+                .convert(any(Path.class), any(Path.class), any(OfficeToPdf.Options.class));
+    }
 
-        PDDocument mockDocument = Mockito.mock(PDDocument.class);
-        when(pdfDocumentFactory.load(any(File.class))).thenReturn(mockDocument);
+    private static ConvertEbookToPdfRequest request(String name, byte[] content) {
+        ConvertEbookToPdfRequest request = new ConvertEbookToPdfRequest();
+        request.setFileInput(
+                new MockMultipartFile("fileInput", name, "application/octet-stream", content));
+        return request;
+    }
 
-        try (MockedStatic<ProcessExecutor> pe = Mockito.mockStatic(ProcessExecutor.class);
-                MockedStatic<WebResponseUtils> wr = Mockito.mockStatic(WebResponseUtils.class);
+    @Test
+    void convertEbookToPdf_passesOptionsAndCleansUp() throws Exception {
+        ConvertEbookToPdfRequest request = request("ebook.epub", "content".getBytes());
+        request.setIncludeTableOfContents(true);
+        request.setIncludePageNumbers(true);
+        converterWritesPdf();
+        when(pdfDocumentFactory.load(any(File.class))).thenReturn(mock(PDDocument.class));
+
+        try (MockedStatic<WebResponseUtils> wr = Mockito.mockStatic(WebResponseUtils.class);
                 MockedStatic<GeneralUtils> gu = Mockito.mockStatic(GeneralUtils.class)) {
+            ResponseEntity<Resource> expected =
+                    ResponseEntity.ok(new ByteArrayResource(new byte[0]));
+            wr.when(() -> WebResponseUtils.pdfFileToWebResponse(any(TempFile.class), anyString()))
+                    .thenReturn(expected);
+            gu.when(() -> GeneralUtils.generateFilename("ebook.epub", ".pdf"))
+                    .thenReturn("ebook.pdf");
 
-            ProcessExecutor executor = Mockito.mock(ProcessExecutor.class);
-            pe.when(() -> ProcessExecutor.getInstance(Processes.CALIBRE)).thenReturn(executor);
-
-            ProcessExecutorResult execResult = Mockito.mock(ProcessExecutorResult.class);
-            when(execResult.getRc()).thenReturn(0);
-
-            @SuppressWarnings("unchecked")
-            ArgumentCaptor<List<String>> commandCaptor = ArgumentCaptor.forClass(List.class);
-            Path expectedInput = workingDir.resolve("ebook.epub");
-            Path expectedOutput = workingDir.resolve("ebook.pdf");
-            when(executor.runCommandWithOutputHandling(
-                            commandCaptor.capture(), eq(workingDir.toFile())))
-                    .thenAnswer(
-                            invocation -> {
-                                Files.writeString(expectedOutput, "pdf");
-                                return execResult;
-                            });
-
-            ResponseEntity<byte[]> expectedResponse = ResponseEntity.ok("result".getBytes());
-            wr.when(
-                            () ->
-                                    WebResponseUtils.pdfDocToWebResponse(
-                                            mockDocument, "ebook_convertedToPDF.pdf"))
-                    .thenReturn(expectedResponse);
-            gu.when(() -> GeneralUtils.generateFilename("ebook.epub", "_convertedToPDF.pdf"))
-                    .thenReturn("ebook_convertedToPDF.pdf");
-
-            ResponseEntity<byte[]> response = controller.convertEbookToPdf(request);
-
-            assertSame(expectedResponse, response);
-
-            List<String> command = commandCaptor.getValue();
-            assertEquals(6, command.size());
-            assertEquals("ebook-convert", command.get(0));
-            assertEquals(expectedInput.toString(), command.get(1));
-            assertEquals(expectedOutput.toString(), command.get(2));
-            assertEquals("--embed-all-fonts", command.get(3));
-            assertEquals("--pdf-add-toc", command.get(4));
-            assertEquals("--pdf-page-numbers", command.get(5));
-
-            assertFalse(Files.exists(expectedInput));
-            assertFalse(Files.exists(expectedOutput));
-            assertEquals(workingDir, deletedDir.get());
-            Mockito.verify(tempFileManager).deleteTempDirectory(workingDir);
+            assertSame(expected, controller.convertEbookToPdf(request));
         }
 
-        if (Files.exists(workingDir)) {
-            try (Stream<Path> paths = Files.walk(workingDir)) {
-                paths.sorted(Comparator.reverseOrder())
-                        .forEach(
-                                path -> {
-                                    try {
-                                        Files.deleteIfExists(path);
-                                    } catch (IOException ignored) {
-                                    }
-                                });
-            }
-        }
+        ArgumentCaptor<OfficeToPdf.Options> options =
+                ArgumentCaptor.forClass(OfficeToPdf.Options.class);
+        Mockito.verify(officeToPdfService)
+                .convert(
+                        eq(workingDir.resolve("ebook.epub")),
+                        eq(workingDir.resolve("ebook.pdf")),
+                        options.capture());
+        assertTrue(options.getValue().tableOfContents());
+        assertTrue(options.getValue().pageNumbers());
+        assertFalse(Files.exists(workingDir.resolve("ebook.epub")));
+        assertFalse(Files.exists(workingDir.resolve("ebook.pdf")));
+        Mockito.verify(tempFileManager).deleteTempDirectory(workingDir);
     }
 
     @Test
     void convertEbookToPdf_withUnsupportedExtensionThrows() {
-        when(endpointConfiguration.isGroupEnabled("Calibre")).thenReturn(true);
-
-        MockMultipartFile unsupported =
-                new MockMultipartFile(
-                        "fileInput", "ebook.exe", "application/octet-stream", new byte[] {1, 2, 3});
-
-        ConvertEbookToPdfRequest request = new ConvertEbookToPdfRequest();
-        request.setFileInput(unsupported);
-
-        assertThrows(IllegalArgumentException.class, () -> controller.convertEbookToPdf(request));
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> controller.convertEbookToPdf(request("ebook.exe", new byte[] {1, 2, 3})));
     }
 
     @Test
     void convertEbookToPdf_withOptimizeForEbookUsesGhostscript() throws Exception {
-        when(endpointConfiguration.isGroupEnabled("Calibre")).thenReturn(true);
         when(endpointConfiguration.isGroupEnabled("Ghostscript")).thenReturn(true);
-
-        MockMultipartFile ebookFile =
-                new MockMultipartFile(
-                        "fileInput", "ebook.epub", "application/epub+zip", "content".getBytes());
-
-        ConvertEbookToPdfRequest request = new ConvertEbookToPdfRequest();
-        request.setFileInput(ebookFile);
+        ConvertEbookToPdfRequest request = request("ebook.epub", "content".getBytes());
         request.setOptimizeForEbook(true);
+        converterWritesPdf();
 
-        Path workingDir = Files.createTempDirectory("ebook-convert-opt-test-");
-        when(tempFileManager.createTempDirectory()).thenReturn(workingDir);
-
-        AtomicReference<Path> deletedDir = new AtomicReference<>();
-        Mockito.doAnswer(
-                        invocation -> {
-                            Path dir = invocation.getArgument(0);
-                            deletedDir.set(dir);
-                            if (Files.exists(dir)) {
-                                try (Stream<Path> paths = Files.walk(dir)) {
-                                    paths.sorted(Comparator.reverseOrder())
-                                            .forEach(
-                                                    path -> {
-                                                        try {
-                                                            Files.deleteIfExists(path);
-                                                        } catch (IOException ignored) {
-                                                        }
-                                                    });
-                                }
-                            }
-                            return null;
-                        })
-                .when(tempFileManager)
-                .deleteTempDirectory(any(Path.class));
-
-        try (MockedStatic<ProcessExecutor> pe = Mockito.mockStatic(ProcessExecutor.class);
-                MockedStatic<GeneralUtils> gu = Mockito.mockStatic(GeneralUtils.class);
+        try (MockedStatic<GeneralUtils> gu = Mockito.mockStatic(GeneralUtils.class);
                 MockedStatic<WebResponseUtils> wr = Mockito.mockStatic(WebResponseUtils.class)) {
-
-            ProcessExecutor executor = Mockito.mock(ProcessExecutor.class);
-            pe.when(() -> ProcessExecutor.getInstance(Processes.CALIBRE)).thenReturn(executor);
-
-            ProcessExecutorResult execResult = Mockito.mock(ProcessExecutorResult.class);
-            when(execResult.getRc()).thenReturn(0);
-
-            Path expectedInput = workingDir.resolve("ebook.epub");
-            Path expectedOutput = workingDir.resolve("ebook.pdf");
-            when(executor.runCommandWithOutputHandling(any(List.class), eq(workingDir.toFile())))
-                    .thenAnswer(
-                            invocation -> {
-                                Files.writeString(expectedOutput, "pdf");
-                                return execResult;
-                            });
-
-            gu.when(() -> GeneralUtils.generateFilename("ebook.epub", "_convertedToPDF.pdf"))
-                    .thenReturn("ebook_convertedToPDF.pdf");
+            gu.when(() -> GeneralUtils.generateFilename("ebook.epub", ".pdf"))
+                    .thenReturn("ebook.pdf");
             byte[] optimizedBytes = "optimized".getBytes(StandardCharsets.UTF_8);
-            gu.when(() -> GeneralUtils.optimizePdfWithGhostscript(Mockito.any(byte[].class)))
+            gu.when(() -> GeneralUtils.optimizePdfWithGhostscript(any(byte[].class)))
                     .thenReturn(optimizedBytes);
+            ResponseEntity<Resource> expected =
+                    ResponseEntity.ok(new ByteArrayResource(optimizedBytes));
+            wr.when(() -> WebResponseUtils.pdfFileToWebResponse(any(TempFile.class), anyString()))
+                    .thenReturn(expected);
 
-            ResponseEntity<byte[]> expectedResponse = ResponseEntity.ok(optimizedBytes);
-            wr.when(
-                            () ->
-                                    WebResponseUtils.bytesToWebResponse(
-                                            optimizedBytes, "ebook_convertedToPDF.pdf"))
-                    .thenReturn(expectedResponse);
-
-            ResponseEntity<byte[]> response = controller.convertEbookToPdf(request);
-
-            assertSame(expectedResponse, response);
-            gu.verify(() -> GeneralUtils.optimizePdfWithGhostscript(Mockito.any(byte[].class)));
-            Mockito.verifyNoInteractions(pdfDocumentFactory);
-            Mockito.verify(tempFileManager).deleteTempDirectory(workingDir);
-            assertEquals(workingDir, deletedDir.get());
-            assertFalse(Files.exists(expectedInput));
-            assertFalse(Files.exists(expectedOutput));
+            assertSame(expected, controller.convertEbookToPdf(request));
+            gu.verify(() -> GeneralUtils.optimizePdfWithGhostscript(any(byte[].class)));
         }
+        Mockito.verifyNoInteractions(pdfDocumentFactory);
+        Mockito.verify(tempFileManager).deleteTempDirectory(workingDir);
+    }
 
-        if (Files.exists(workingDir)) {
-            try (Stream<Path> paths = Files.walk(workingDir)) {
-                paths.sorted(Comparator.reverseOrder())
-                        .forEach(
-                                path -> {
-                                    try {
-                                        Files.deleteIfExists(path);
-                                    } catch (IOException ignored) {
-                                    }
-                                });
-            }
+    @Test
+    void convertEbookToPdf_sanitizesDocxBeforeConverting() throws Exception {
+        byte[] uploaded = "linked-picture-docx".getBytes(StandardCharsets.UTF_8);
+        byte[] sanitized = "sanitized-docx".getBytes(StandardCharsets.UTF_8);
+        when(officeDocumentSanitizer.isSanitizableExtension("docx")).thenReturn(true);
+        when(officeDocumentSanitizer.sanitize(uploaded, "docx")).thenReturn(sanitized);
+        AtomicReference<byte[]> seen = new AtomicReference<>();
+        Mockito.doAnswer(
+                        inv -> {
+                            seen.set(Files.readAllBytes(inv.getArgument(0)));
+                            throw new IOException("conversion failed");
+                        })
+                .when(officeToPdfService)
+                .convert(any(Path.class), any(Path.class), any(OfficeToPdf.Options.class));
+
+        assertThrows(
+                IOException.class,
+                () -> controller.convertEbookToPdf(request("book.docx", uploaded)));
+
+        assertArrayEquals(sanitized, seen.get());
+        Mockito.verify(tempFileManager).deleteTempDirectory(workingDir);
+    }
+
+    @Test
+    void convertEbookToPdf_rejectedDocxNeverConverts() throws Exception {
+        byte[] uploaded = "docx".getBytes(StandardCharsets.UTF_8);
+        when(officeDocumentSanitizer.isSanitizableExtension("docx")).thenReturn(true);
+        when(officeDocumentSanitizer.sanitize(uploaded, "docx"))
+                .thenThrow(new IOException("part could not be sanitized"));
+
+        assertThrows(
+                IOException.class,
+                () -> controller.convertEbookToPdf(request("book.docx", uploaded)));
+
+        Mockito.verify(officeToPdfService, Mockito.never())
+                .convert(any(Path.class), any(Path.class), any(OfficeToPdf.Options.class));
+        Mockito.verify(tempFileManager).deleteTempDirectory(workingDir);
+    }
+
+    @Test
+    void convertEbookToPdf_missingOutputFails() throws Exception {
+        IllegalStateException e =
+                assertThrows(
+                        IllegalStateException.class,
+                        () -> controller.convertEbookToPdf(request("book.mobi", new byte[] {1})));
+        assertEquals("The ebook converter did not produce a PDF output", e.getMessage());
+    }
+
+    private static void deleteRecursively(Path dir) throws IOException {
+        if (dir == null || !Files.exists(dir)) {
+            return;
+        }
+        try (Stream<Path> paths = Files.walk(dir)) {
+            paths.sorted(Comparator.reverseOrder())
+                    .forEach(
+                            path -> {
+                                try {
+                                    Files.deleteIfExists(path);
+                                } catch (IOException ignored) {
+                                }
+                            });
         }
     }
 }

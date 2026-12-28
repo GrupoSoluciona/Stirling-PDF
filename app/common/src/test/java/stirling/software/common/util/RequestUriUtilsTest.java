@@ -3,338 +3,525 @@ package stirling.software.common.util;
 import static org.junit.jupiter.api.Assertions.*;
 
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.ValueSource;
 
-public class RequestUriUtilsTest {
+class RequestUriUtilsTest {
+
+    // --- isStaticResource tests ---
 
     @Test
-    void testIsStaticResource() {
-        // Test static resources without context path
-        assertTrue(
-                RequestUriUtils.isStaticResource("/css/styles.css"), "CSS files should be static");
-        assertTrue(RequestUriUtils.isStaticResource("/js/script.js"), "JS files should be static");
-        assertTrue(
-                RequestUriUtils.isStaticResource("/images/logo.png"),
-                "Image files should be static");
-        assertTrue(
-                RequestUriUtils.isStaticResource("/public/index.html"),
-                "Public files should be static");
-        assertTrue(
-                RequestUriUtils.isStaticResource("/pdfjs/pdf.worker.js"),
-                "PDF.js files should be static");
-        assertTrue(
-                RequestUriUtils.isStaticResource("/pdfium/pdfium.wasm"),
-                "PDFium wasm should be static");
-        assertTrue(
-                RequestUriUtils.isStaticResource("/api/v1/info/status"),
-                "API status should be static");
-        assertTrue(
-                RequestUriUtils.isStaticResource("/some-path/icon.svg"),
-                "SVG files should be static");
-        assertTrue(RequestUriUtils.isStaticResource("/login"), "Login page should be static");
-        assertTrue(RequestUriUtils.isStaticResource("/error"), "Error page should be static");
-
-        // Test non-static resources
-        assertFalse(
-                RequestUriUtils.isStaticResource("/api/v1/users"),
-                "API users should not be static");
-        assertFalse(
-                RequestUriUtils.isStaticResource("/api/v1/orders"),
-                "API orders should not be static");
-        assertFalse(RequestUriUtils.isStaticResource("/"), "Root path should not be static");
-        assertFalse(
-                RequestUriUtils.isStaticResource("/register"),
-                "Register page should not be static");
-        assertFalse(
-                RequestUriUtils.isStaticResource("/api/v1/products"),
-                "API products should not be static");
+    void testIsStaticResource_nullUri() {
+        assertFalse(RequestUriUtils.isStaticResource(null));
     }
 
     @Test
-    void testIsFrontendRoute() {
-        assertTrue(
-                RequestUriUtils.isFrontendRoute("", "/"), "Root path should be a frontend route");
-        assertTrue(
-                RequestUriUtils.isFrontendRoute("", "/app/dashboard"),
-                "React routes without extensions should be frontend routes");
-        assertFalse(
-                RequestUriUtils.isFrontendRoute("", "/api/v1/users"),
-                "API routes should not be frontend routes");
-        assertFalse(
-                RequestUriUtils.isFrontendRoute("", "/register"),
-                "Register should not be treated as a frontend route");
-        assertFalse(
-                RequestUriUtils.isFrontendRoute("", "/pipeline/jobs"),
-                "Pipeline should not be treated as a frontend route");
-        assertFalse(
-                RequestUriUtils.isFrontendRoute("", "/files/download"),
-                "Files path should not be treated as a frontend route");
+    void testIsStaticResource_cssDirectory() {
+        assertTrue(RequestUriUtils.isStaticResource("/css/style.css"));
     }
 
     @Test
-    void testIsStaticResourceWithContextPath() {
-        String contextPath = "/myapp";
-
-        // Test static resources with context path
-        assertTrue(
-                RequestUriUtils.isStaticResource(contextPath, contextPath + "/css/styles.css"),
-                "CSS with context path should be static");
-        assertTrue(
-                RequestUriUtils.isStaticResource(contextPath, contextPath + "/js/script.js"),
-                "JS with context path should be static");
-        assertTrue(
-                RequestUriUtils.isStaticResource(contextPath, contextPath + "/images/logo.png"),
-                "Images with context path should be static");
-        assertTrue(
-                RequestUriUtils.isStaticResource(contextPath, contextPath + "/login"),
-                "Login with context path should be static");
-
-        // Test non-static resources with context path
-        assertFalse(
-                RequestUriUtils.isStaticResource(contextPath, contextPath + "/api/v1/users"),
-                "API users with context path should not be static");
-        assertFalse(
-                RequestUriUtils.isStaticResource(contextPath, "/"),
-                "Root path with context path should not be static");
-    }
-
-    @ParameterizedTest
-    @ValueSource(
-            strings = {
-                "robots.txt",
-                "/favicon.ico",
-                "/icon.svg",
-                "/image.png",
-                "/locales/en/translation.toml",
-                "/site.webmanifest",
-                "/app/logo.svg",
-                "/downloads/document.png",
-                "/assets/brand.ico",
-                "/any/path/with/image.svg",
-                "/deep/nested/folder/icon.png",
-                "/pdfium/pdfium.wasm"
-            })
-    void testIsStaticResourceWithFileExtensions(String path) {
-        assertTrue(
-                RequestUriUtils.isStaticResource(path),
-                "Files with specific extensions should be static regardless of path");
+    void testIsStaticResource_jsDirectory() {
+        assertTrue(RequestUriUtils.isStaticResource("/js/app.js"));
     }
 
     @Test
-    void testIsTrackableResource() {
-        // Test non-trackable resources (returns false)
-        assertFalse(
-                RequestUriUtils.isTrackableResource("/js/script.js"),
-                "JS files should not be trackable");
-        assertFalse(
-                RequestUriUtils.isTrackableResource("/v1/api-docs"),
-                "API docs should not be trackable");
-        assertFalse(
-                RequestUriUtils.isTrackableResource("robots.txt"),
-                "robots.txt should not be trackable");
-        assertFalse(
-                RequestUriUtils.isTrackableResource("/images/logo.png"),
-                "Images should not be trackable");
-        assertFalse(
-                RequestUriUtils.isTrackableResource("/styles.css"),
-                "CSS files should not be trackable");
-        assertFalse(
-                RequestUriUtils.isTrackableResource("/script.js.map"),
-                "Map files should not be trackable");
-        assertFalse(
-                RequestUriUtils.isTrackableResource("/icon.svg"),
-                "SVG files should not be trackable");
-        assertFalse(
-                RequestUriUtils.isTrackableResource("/popularity.txt"),
-                "Popularity file should not be trackable");
-        assertFalse(
-                RequestUriUtils.isTrackableResource("/script.js"),
-                "JS files should not be trackable");
-        assertFalse(
-                RequestUriUtils.isTrackableResource("/pdfium/pdfium.wasm"),
-                "PDFium wasm should not be trackable");
-        assertFalse(
-                RequestUriUtils.isTrackableResource("/swagger/index.html"),
-                "Swagger files should not be trackable");
-        assertFalse(
-                RequestUriUtils.isTrackableResource("/api/v1/info/status"),
-                "API info should not be trackable");
-        assertFalse(
-                RequestUriUtils.isTrackableResource("/site.webmanifest"),
-                "Webmanifest should not be trackable");
-        assertFalse(
-                RequestUriUtils.isTrackableResource("/fonts/font.woff"),
-                "Fonts should not be trackable");
-        assertFalse(
-                RequestUriUtils.isTrackableResource("/pdfjs/viewer.js"),
-                "PDF.js files should not be trackable");
-
-        // Test trackable resources (returns true)
-        assertTrue(RequestUriUtils.isTrackableResource("/login"), "Login page should be trackable");
-        assertTrue(
-                RequestUriUtils.isTrackableResource("/register"),
-                "Register page should be trackable");
-        assertTrue(
-                RequestUriUtils.isTrackableResource("/api/v1/users"),
-                "API users should be trackable");
-        assertTrue(RequestUriUtils.isTrackableResource("/"), "Root path should be trackable");
-        assertTrue(
-                RequestUriUtils.isTrackableResource("/some-other-path"),
-                "Other paths should be trackable");
+    void testIsStaticResource_imagesDirectory() {
+        assertTrue(RequestUriUtils.isStaticResource("/images/logo.png"));
     }
 
     @Test
-    void testIsTrackableResourceWithContextPath() {
-        String contextPath = "/myapp";
-
-        // Test with context path
-        assertFalse(
-                RequestUriUtils.isTrackableResource(contextPath, "/js/script.js"),
-                "JS files should not be trackable with context path");
-        assertTrue(
-                RequestUriUtils.isTrackableResource(contextPath, "/login"),
-                "Login page should be trackable with context path");
-
-        // Additional tests with context path
-        assertFalse(
-                RequestUriUtils.isTrackableResource(contextPath, "/fonts/custom.woff"),
-                "Font files should not be trackable with context path");
-        assertFalse(
-                RequestUriUtils.isTrackableResource(contextPath, "/images/header.png"),
-                "Images should not be trackable with context path");
-        assertFalse(
-                RequestUriUtils.isTrackableResource(contextPath, "/swagger/ui.html"),
-                "Swagger UI should not be trackable with context path");
-        assertTrue(
-                RequestUriUtils.isTrackableResource(contextPath, "/account/profile"),
-                "Account page should be trackable with context path");
-        assertTrue(
-                RequestUriUtils.isTrackableResource(contextPath, "/pdf/view"),
-                "PDF view page should be trackable with context path");
-    }
-
-    @ParameterizedTest
-    @ValueSource(
-            strings = {
-                "/js/util.js",
-                "/v1/api-docs/swagger.json",
-                "/robots.txt",
-                "/images/header/logo.png",
-                "/styles/theme.css",
-                "/build/app.js.map",
-                "/assets/icon.svg",
-                "/data/popularity.txt",
-                "/bundle.js",
-                "/api/swagger-ui.html",
-                "/api/v1/info/health",
-                "/site.webmanifest",
-                "/fonts/roboto.woff",
-                "/pdfjs/viewer.js",
-                "/pdfium/pdfium.wasm"
-            })
-    void testNonTrackableResources(String path) {
-        assertFalse(
-                RequestUriUtils.isTrackableResource(path),
-                "Resources matching patterns should not be trackable: " + path);
-    }
-
-    @ParameterizedTest
-    @ValueSource(
-            strings = {
-                "/",
-                "/home",
-                "/login",
-                "/register",
-                "/pdf/merge",
-                "/pdf/split",
-                "/api/v1/users/1",
-                "/api/v1/documents/process",
-                "/settings",
-                "/account/profile",
-                "/dashboard",
-                "/help",
-                "/about"
-            })
-    void testTrackableResources(String path) {
-        assertTrue(
-                RequestUriUtils.isTrackableResource(path),
-                "App routes should be trackable: " + path);
+    void testIsStaticResource_robotsTxt() {
+        assertTrue(RequestUriUtils.isStaticResource("/robots.txt"));
     }
 
     @Test
-    void testEdgeCases() {
-        // Test with empty strings
-        assertFalse(RequestUriUtils.isStaticResource("", ""), "Empty path should not be static");
-        assertTrue(RequestUriUtils.isTrackableResource("", ""), "Empty path should be trackable");
-
-        // Test with null-like behavior (would actually throw NPE in real code)
-        // These are not actual null tests but shows handling of odd cases
-        assertFalse(RequestUriUtils.isStaticResource("null"), "String 'null' should not be static");
-
-        // Test String "null" as a path
-        boolean isTrackable = RequestUriUtils.isTrackableResource("null");
-        assertTrue(isTrackable, "String 'null' should be trackable");
-
-        // Mixed case extensions test - note that Java's endsWith() is case-sensitive
-        // We'll check actual behavior and document it rather than asserting
-
-        // Always test the lowercase versions which should definitely work
-        assertTrue(
-                RequestUriUtils.isStaticResource("/logo.png"), "PNG (lowercase) should be static");
-        assertTrue(
-                RequestUriUtils.isStaticResource("/icon.svg"), "SVG (lowercase) should be static");
-
-        // Path with query parameters
-        assertFalse(
-                RequestUriUtils.isStaticResource("/api/users?page=1"),
-                "Path with query params should respect base path");
-        assertTrue(
-                RequestUriUtils.isStaticResource("/images/logo.png?v=123"),
-                "Static resource with query params should still be static");
-
-        // Paths with fragments
-        assertTrue(
-                RequestUriUtils.isStaticResource("/css/styles.css#section1"),
-                "CSS with fragment should be static");
-
-        // Multiple dots in filename
-        assertTrue(
-                RequestUriUtils.isStaticResource("/js/jquery.min.js"),
-                "JS with multiple dots should be static");
-
-        // Special characters in path
-        assertTrue(
-                RequestUriUtils.isStaticResource("/images/user's-photo.png"),
-                "Path with special chars should be handled correctly");
+    void testIsStaticResource_faviconIco() {
+        assertTrue(RequestUriUtils.isStaticResource("/favicon.ico"));
     }
 
     @Test
-    void testComplexPaths() {
-        // Test complex static resource paths
-        assertTrue(
-                RequestUriUtils.isStaticResource("/css/theme/dark/styles.css"),
-                "Nested CSS should be static");
-        assertTrue(
-                RequestUriUtils.isStaticResource("/fonts/open-sans/bold/font.woff"),
-                "Nested font should be static");
-        assertTrue(
-                RequestUriUtils.isStaticResource("/js/vendor/jquery/3.5.1/jquery.min.js"),
-                "Versioned JS should be static");
+    void testIsStaticResource_loginPath() {
+        assertTrue(RequestUriUtils.isStaticResource("/login"));
+    }
 
-        // Test complex paths with context
-        String contextPath = "/app";
-        assertTrue(
-                RequestUriUtils.isStaticResource(
-                        contextPath, contextPath + "/css/theme/dark/styles.css"),
-                "Nested CSS with context should be static");
+    @Test
+    void testIsStaticResource_errorPath() {
+        assertTrue(RequestUriUtils.isStaticResource("/error"));
+    }
 
-        // Test boundary cases for isTrackableResource
+    @Test
+    void testIsStaticResource_svgExtension() {
+        assertTrue(RequestUriUtils.isStaticResource("/some/path/icon.svg"));
+    }
+
+    @Test
+    void testIsStaticResource_apiRoute_notStatic() {
+        assertFalse(RequestUriUtils.isStaticResource("/api/v1/convert"));
+    }
+
+    @Test
+    void testIsStaticResource_percentEncodedApiRoute_notStatic() {
+        assertFalse(RequestUriUtils.isStaticResource("/%61pi/v1/general/files/report.png"));
+        assertFalse(RequestUriUtils.isStaticResource("/app", "/%61pp/a%70i/v1/x.js"));
+    }
+
+    @Test
+    void testIsStaticResource_apiStatusEndpoint() {
+        assertTrue(RequestUriUtils.isStaticResource("/api/v1/info/status"));
+    }
+
+    @Test
+    void testIsStaticResource_withContextPath() {
+        assertTrue(RequestUriUtils.isStaticResource("/app", "/app/css/style.css"));
+    }
+
+    @Test
+    void testIsStaticResource_mobileScannerPath() {
+        assertTrue(RequestUriUtils.isStaticResource("/mobile-scanner"));
+    }
+
+    @Test
+    void testIsStaticResource_mobileSignPath() {
+        // The phone-side signature drawing page, reached from the Sign tool QR code.
+        assertTrue(RequestUriUtils.isStaticResource("/mobile-sign"));
+        assertTrue(RequestUriUtils.isStaticResource("/app", "/app/mobile-sign"));
+    }
+
+    @Test
+    void testIsStaticResource_portalShell() {
+        // The admin portal SPA shell (/processor) is served pre-auth so it's directly navigable.
+        assertTrue(RequestUriUtils.isStaticResource("/processor"));
+        assertTrue(RequestUriUtils.isStaticResource("/processor/users"));
+        assertTrue(RequestUriUtils.isStaticResource("/app", "/app/processor"));
+    }
+
+    // --- isFrontendRoute tests ---
+
+    @Test
+    void testIsFrontendRoute_nullUri() {
+        assertFalse(RequestUriUtils.isFrontendRoute("", null));
+    }
+
+    @Test
+    void testIsFrontendRoute_apiPath() {
+        assertFalse(RequestUriUtils.isFrontendRoute("", "/api/v1/convert"));
+    }
+
+    @Test
+    void testIsFrontendRoute_percentEncodedApiPath() {
+        assertFalse(RequestUriUtils.isFrontendRoute("", "/%61pi/v1/info/load/all"));
+        assertFalse(RequestUriUtils.isFrontendRoute("", "/a%70%69/v1/info/load/all"));
+        assertFalse(RequestUriUtils.isFrontendRoute("/app", "/app/%61pi/v1/info/load/all"));
+        assertFalse(RequestUriUtils.isFrontendRoute("/app", "/%61pp/api/v1/info/load/all"));
+        assertFalse(RequestUriUtils.isFrontendRoute("", "/%61ctuator/prometheus"));
+    }
+
+    @Test
+    void testIsFrontendRoute_backendOnlyPath() {
+        assertFalse(RequestUriUtils.isFrontendRoute("", "/swagger"));
+        assertFalse(RequestUriUtils.isFrontendRoute("", "/register"));
+        assertFalse(RequestUriUtils.isFrontendRoute("", "/actuator"));
+    }
+
+    @Test
+    void testIsFrontendRoute_extensionlessPath() {
+        assertTrue(RequestUriUtils.isFrontendRoute("", "/merge"));
+        assertTrue(RequestUriUtils.isFrontendRoute("", "/split-pdf"));
+    }
+
+    @Test
+    void testIsFrontendRoute_editorRouteOwnedByFrontend() {
+        // /editor (and its tool routes) is an SPA route: a direct-nav/refresh must
+        // serve index.html, not the auth filter's 302-to-/login. Regression test for
+        // the editor moving from / to /editor, whose refresh bounced processor users
+        // to the processor because the redirect dropped the return path.
+        assertTrue(RequestUriUtils.isFrontendRoute("", "/editor"));
+        assertTrue(RequestUriUtils.isFrontendRoute("/app", "/app/editor"));
+    }
+
+    @Test
+    void testIsFrontendRoute_filesRouteOwnedByFrontend() {
+        // /files and /files/<folder-uuid> are FileManagerView routes - they
+        // must fall through to the SPA index.html, not get blocked by the
+        // backend auth filter. Regression test for direct-nav/refresh on
+        // the file manager returning a 401 JSON.
+        assertTrue(RequestUriUtils.isFrontendRoute("", "/files"));
+        assertTrue(
+                RequestUriUtils.isFrontendRoute("", "/files/3331910a-4155-4f71-8111-e38c896bc458"));
+    }
+
+    @Test
+    void testIsFrontendRoute_pathWithExtension() {
+        assertFalse(RequestUriUtils.isFrontendRoute("", "/some/file.pdf"));
+    }
+
+    @Test
+    void testIsFrontendRoute_blankPath() {
+        assertFalse(RequestUriUtils.isFrontendRoute("", ""));
+    }
+
+    // --- isTrackableResource tests ---
+
+    @Test
+    void testIsTrackableResource_jsPath() {
+        assertFalse(RequestUriUtils.isTrackableResource("/js/app.js"));
+    }
+
+    @Test
+    void testIsTrackableResource_cssFile() {
+        assertFalse(RequestUriUtils.isTrackableResource("/some/file.css"));
+    }
+
+    @Test
+    void testIsTrackableResource_apiPage() {
+        assertTrue(RequestUriUtils.isTrackableResource("/api/v1/convert"));
+    }
+
+    @Test
+    void testIsTrackableResource_swaggerPath() {
+        assertFalse(RequestUriUtils.isTrackableResource("/swagger-ui/index.html"));
+    }
+
+    @Test
+    void testIsTrackableResource_infoApi() {
+        assertFalse(RequestUriUtils.isTrackableResource("/api/v1/info/status"));
+    }
+
+    // --- isPublicAuthEndpoint tests ---
+
+    @Test
+    void testIsPublicAuthEndpoint_loginPath() {
+        assertTrue(RequestUriUtils.isPublicAuthEndpoint("/login", ""));
+    }
+
+    @Test
+    void testIsPublicAuthEndpoint_oauthPath() {
+        assertTrue(RequestUriUtils.isPublicAuthEndpoint("/oauth2/authorization/google", ""));
+    }
+
+    @Test
+    void testIsPublicAuthEndpoint_healthEndpoint() {
+        assertTrue(RequestUriUtils.isPublicAuthEndpoint("/actuator/health", ""));
+    }
+
+    @Test
+    void testIsPublicAuthEndpoint_regularApiNotPublic() {
+        assertFalse(RequestUriUtils.isPublicAuthEndpoint("/api/v1/convert", ""));
+    }
+
+    @Test
+    void testIsPublicAuthEndpoint_webhookReceiver() {
+        // The webhook source receiver authenticates each delivery by HMAC signature, not a session.
+        assertTrue(RequestUriUtils.isPublicAuthEndpoint("/api/v1/webhooks/whk_abc123", ""));
+        assertTrue(
+                RequestUriUtils.isPublicAuthEndpoint(
+                        "/api/v1/connected-accounts/callback/microsoft", ""));
         assertFalse(
-                RequestUriUtils.isTrackableResource("/js-framework/components"),
-                "Path starting with js- should not be treated as JS resource");
+                RequestUriUtils.isPublicAuthEndpoint(
+                        "/api/v1/connected-accounts/12/access-token", ""));
+        assertTrue(RequestUriUtils.isPublicAuthEndpoint("/app/api/v1/webhooks/whk_abc123", "/app"));
+    }
+
+    @Test
+    void testIsPublicAuthEndpoint_mcpAuthorizationServer() {
+        // Clients reach discovery, registration and token with no credentials at all.
+        assertTrue(
+                RequestUriUtils.isPublicAuthEndpoint(
+                        "/.well-known/oauth-authorization-server", ""));
+        assertTrue(RequestUriUtils.isPublicAuthEndpoint("/.well-known/jwks.json", ""));
+        assertTrue(RequestUriUtils.isPublicAuthEndpoint("/api/v1/mcp/oauth/register", ""));
+        assertTrue(RequestUriUtils.isPublicAuthEndpoint("/api/v1/mcp/uploads/abc", ""));
+        assertFalse(RequestUriUtils.isPublicAuthEndpoint("/api/v1/mcp/uploads", ""));
+        assertTrue(RequestUriUtils.isPublicAuthEndpoint("/app/api/v1/mcp/oauth/token", "/app"));
+        assertFalse(RequestUriUtils.isPublicAuthEndpoint("/api/v1/mcp/oauth/authorizations", ""));
+        assertFalse(RequestUriUtils.isPublicAuthEndpoint("/api/v1/mcp/oauth/grants", ""));
+    }
+
+    @Test
+    void testIsPublicAuthEndpoint_mobileScannerPhoneCallsOnly() {
+        // The phone has no credentials; everything the desktop calls stays behind login.
+        assertTrue(
+                RequestUriUtils.isPublicAuthEndpoint(
+                        "/api/v1/mobile-scanner/validate-session/abc", ""));
+        assertTrue(RequestUriUtils.isPublicAuthEndpoint("/api/v1/mobile-scanner/upload/abc", ""));
+        assertTrue(
+                RequestUriUtils.isPublicAuthEndpoint(
+                        "/app/api/v1/mobile-scanner/upload/abc", "/app"));
         assertFalse(
-                RequestUriUtils.isTrackableResource("/fonts-selection"),
-                "Path starting with fonts- should not be treated as font resource");
+                RequestUriUtils.isPublicAuthEndpoint(
+                        "/api/v1/mobile-scanner/create-session/abc", ""));
+        assertFalse(RequestUriUtils.isPublicAuthEndpoint("/api/v1/mobile-scanner/files/abc", ""));
+        assertFalse(
+                RequestUriUtils.isPublicAuthEndpoint(
+                        "/api/v1/mobile-scanner/download/abc/a.jpg", ""));
+        assertFalse(RequestUriUtils.isPublicAuthEndpoint("/api/v1/mobile-scanner/session/abc", ""));
+        // Anything beyond a bare session id stays protected, whatever the firewall allows.
+        assertFalse(
+                RequestUriUtils.isPublicAuthEndpoint(
+                        "/api/v1/mobile-scanner/upload/abc/../../files/abc", ""));
+        assertFalse(
+                RequestUriUtils.isPublicAuthEndpoint(
+                        "/api/v1/mobile-scanner/upload/abc/extra", ""));
+        assertFalse(RequestUriUtils.isPublicAuthEndpoint("/api/v1/mobile-scanner/upload/", ""));
+    }
+
+    @Test
+    void testIsPublicAuthEndpoint_withContextPath() {
+        assertTrue(RequestUriUtils.isPublicAuthEndpoint("/app/login", "/app"));
+    }
+
+    // --- share-link download API (public links are checked by the service) ---
+
+    @Test
+    void testIsPublicAuthEndpoint_shareLinkDownloadApi() {
+        assertTrue(
+                RequestUriUtils.isPublicAuthEndpoint(
+                        "/api/v1/storage/share-links/00dcac3a-fc7a-4989-9c4f-97745484d62f", ""));
+    }
+
+    @Test
+    void testIsPublicAuthEndpoint_shareLinkMetadataApi() {
+        assertTrue(
+                RequestUriUtils.isPublicAuthEndpoint(
+                        "/api/v1/storage/share-links/00dcac3a-fc7a-4989-9c4f-97745484d62f/metadata",
+                        ""));
+    }
+
+    @Test
+    void testIsPublicAuthEndpoint_shareLinkOtherApisStayProtected() {
+        String link = "/api/v1/storage/share-links/00dcac3a-fc7a-4989-9c4f-97745484d62f";
+        assertFalse(
+                RequestUriUtils.isPublicAuthEndpoint("/api/v1/storage/share-links/accessed", ""));
+        assertFalse(RequestUriUtils.isPublicAuthEndpoint(link + "/metadata/extra", ""));
+        assertFalse(RequestUriUtils.isPublicAuthEndpoint(link + "/accesses", ""));
+        assertFalse(RequestUriUtils.isPublicAuthEndpoint(link + "/", ""));
+        assertFalse(
+                RequestUriUtils.isPublicAuthEndpoint(
+                        "/api/v1/storage/files/1/shares/links/"
+                                + "00dcac3a-fc7a-4989-9c4f-97745484d62f/accesses",
+                        ""));
+    }
+
+    // --- share-link SPA bootstrap ---
+
+    @Test
+    void testIsPublicAuthEndpoint_shareLinkToken() {
+        assertTrue(
+                RequestUriUtils.isPublicAuthEndpoint(
+                        "/share/00dcac3a-fc7a-4989-9c4f-97745484d62f", ""));
+    }
+
+    @Test
+    void testIsPublicAuthEndpoint_shareLinkTokenTrailingSlash() {
+        assertTrue(
+                RequestUriUtils.isPublicAuthEndpoint(
+                        "/share/00dcac3a-fc7a-4989-9c4f-97745484d62f/", ""));
+    }
+
+    @Test
+    void testIsPublicAuthEndpoint_shareLinkWithContextPath() {
+        assertTrue(
+                RequestUriUtils.isPublicAuthEndpoint(
+                        "/app/share/00dcac3a-fc7a-4989-9c4f-97745484d62f", "/app"));
+    }
+
+    @Test
+    void testIsPublicAuthEndpoint_shareLinkWithInvalidTokenLength() {
+        assertFalse(RequestUriUtils.isPublicAuthEndpoint("/share/abc123", ""));
+        assertFalse(
+                RequestUriUtils.isPublicAuthEndpoint(
+                        "/share/00dcac3a-fc7a-4989-9c4f-97745484d62fa", ""));
+    }
+
+    @Test
+    void testIsPublicAuthEndpoint_shareRootNotPublic() {
+        // Avoid matching bare "/share" or "/share/" - must have a token segment
+        assertFalse(RequestUriUtils.isPublicAuthEndpoint("/share", ""));
+        assertFalse(RequestUriUtils.isPublicAuthEndpoint("/share/", ""));
+    }
+
+    @Test
+    void testIsPublicAuthEndpoint_shareNestedPathNotPublic() {
+        // Guard against future additions like /share/<token>/download becoming accidentally public
+        assertFalse(RequestUriUtils.isPublicAuthEndpoint("/share/abc123/download", ""));
+        assertFalse(RequestUriUtils.isPublicAuthEndpoint("/share/abc/admin", ""));
+    }
+
+    @Test
+    void testIsShareLinkRead_onlyTheTokenDownloadAndMetadataPaths() {
+        String link = "/api/v1/storage/share-links/00dcac3a-fc7a-4989-9c4f-97745484d62f";
+        assertTrue(RequestUriUtils.isShareLinkRead(link, ""));
+        assertTrue(RequestUriUtils.isShareLinkRead("/app" + link, "/app"));
+        assertTrue(RequestUriUtils.isShareLinkRead(link + "/metadata", ""));
+        assertTrue(RequestUriUtils.isShareLinkRead("/app" + link + "/metadata", "/app"));
+        assertFalse(RequestUriUtils.isShareLinkRead(link + "/accesses", ""));
+        assertFalse(RequestUriUtils.isShareLinkRead("/api/v1/storage/share-links/accessed", ""));
+        assertFalse(
+                RequestUriUtils.isShareLinkRead("/share/00dcac3a-fc7a-4989-9c4f-97745484d62f", ""));
+    }
+
+    @Test
+    void testIsPublicAuthEndpoint_shareApiStillProtected() {
+        // Share-link data APIs must NOT be public - they enforce auth + access checks
+        assertFalse(RequestUriUtils.isPublicAuthEndpoint("/api/v1/storage/share-links/abc123", ""));
+        assertFalse(
+                RequestUriUtils.isPublicAuthEndpoint(
+                        "/api/v1/storage/share-links/abc123/metadata", ""));
+    }
+
+    // --- invite-accept SPA bootstrap ---
+
+    private static final String INVITE_TOKEN = "06a20e7e-2e35-4e26-be7d-2dce14f28f12";
+
+    @Test
+    void testIsPublicAuthEndpoint_inviteLinkToken() {
+        assertTrue(RequestUriUtils.isPublicAuthEndpoint("/invite/" + INVITE_TOKEN, ""));
+    }
+
+    @Test
+    void testIsPublicAuthEndpoint_inviteLinkTokenTrailingSlash() {
+        assertTrue(RequestUriUtils.isPublicAuthEndpoint("/invite/" + INVITE_TOKEN + "/", ""));
+    }
+
+    @Test
+    void testIsPublicAuthEndpoint_inviteLinkWithContextPath() {
+        assertTrue(RequestUriUtils.isPublicAuthEndpoint("/app/invite/" + INVITE_TOKEN, "/app"));
+    }
+
+    @Test
+    void testIsPublicAuthEndpoint_inviteRootNotPublic() {
+        // Avoid matching bare "/invite" or "/invite/" - must have a token segment
+        assertFalse(RequestUriUtils.isPublicAuthEndpoint("/invite", ""));
+        assertFalse(RequestUriUtils.isPublicAuthEndpoint("/invite/", ""));
+    }
+
+    @Test
+    void testIsPublicAuthEndpoint_inviteNestedPathNotPublic() {
+        // Guard against future additions like /invite/<token>/foo becoming accidentally public
+        assertFalse(RequestUriUtils.isPublicAuthEndpoint("/invite/" + INVITE_TOKEN + "/foo", ""));
+    }
+
+    @Test
+    void testIsPublicAuthEndpoint_invitePrefixDoesNotOvermatch() {
+        // "/inviteX" must not match the invite pattern
+        assertFalse(RequestUriUtils.isPublicAuthEndpoint("/inviteX", ""));
+    }
+
+    @Test
+    void testIsPublicAuthEndpoint_inviteNonUuidTokenNotPublic() {
+        // Only exactly-shaped 36-char lowercase UUID tokens are treated as invite links
+        assertFalse(RequestUriUtils.isPublicAuthEndpoint("/invite/abc123", ""));
+    }
+
+    @Test
+    void testIsPublicAuthEndpoint_inviteUppercaseUuidNotPublic() {
+        // Tokens are generated lowercase by UUID.randomUUID().toString()
+        assertFalse(
+                RequestUriUtils.isPublicAuthEndpoint(
+                        "/invite/06A20E7E-2E35-4E26-BE7D-2DCE14F28F12", ""));
+    }
+
+    @Test
+    void testIsPublicAuthEndpoint_inviteWrongLengthNotPublic() {
+        // 35-char and 37-char UUID-like tokens are not valid UUIDs
+        assertFalse(
+                RequestUriUtils.isPublicAuthEndpoint(
+                        "/invite/06a20e7e-2e35-4e26-be7d-2dce14f28f1", ""));
+        assertFalse(
+                RequestUriUtils.isPublicAuthEndpoint(
+                        "/invite/06a20e7e-2e35-4e26-be7d-2dce14f28f122", ""));
+    }
+
+    @Test
+    void testIsPublicAuthEndpoint_inviteWrongGroupingNotPublic() {
+        // Groups of 8-4-4-4-4 must not be shifted around (e.g. 4-4-4-4-8)
+        assertFalse(
+                RequestUriUtils.isPublicAuthEndpoint(
+                        "/invite/06a2-0e7e-2e35-4e26-be7d2dce14f28f12", ""));
+    }
+
+    @Test
+    void testIsPublicAuthEndpoint_inviteTokenInvalidCharsNotPublic() {
+        // Hex-only; anything outside [0-9a-f] or the UUID hyphens is rejected
+        assertFalse(RequestUriUtils.isPublicAuthEndpoint("/invite/abc$123", ""));
+        assertFalse(RequestUriUtils.isPublicAuthEndpoint("/invite/abc..123", ""));
+        assertFalse(RequestUriUtils.isPublicAuthEndpoint("/invite/abc%2F123", ""));
+        assertFalse(
+                RequestUriUtils.isPublicAuthEndpoint(
+                        "/invite/06a20e7e-2e35-4e26-be7d-2dce14f28f1g", ""));
+    }
+
+    @Test
+    void testNormalizeUri_decodesAndStripsContextPath() {
+        assertEquals(
+                "/api/v1/info/load/all",
+                RequestUriUtils.normalizeUri("", "/%61pi/v1/info/load/all"));
+        assertEquals(
+                "/api/v1/info/load/all",
+                RequestUriUtils.normalizeUri(null, "/%61pi/v1/info/load/all"));
+        assertEquals(
+                "/actuator/prometheus", RequestUriUtils.normalizeUri("", "/%61ctuator/prometheus"));
+        assertEquals("/api/x.png", RequestUriUtils.normalizeUri("", "/a%70i/x.png"));
+        assertEquals("/api/v1/x", RequestUriUtils.normalizeUri("/app", "/app/%61pi/v1/x"));
+        assertEquals("/api/v1/x", RequestUriUtils.normalizeUri("/app", "/%61pp/api/v1/x"));
+        assertEquals("/files/abc", RequestUriUtils.normalizeUri("/app", "/app/files/abc"));
+        assertEquals("/", RequestUriUtils.normalizeUri("", "/"));
+    }
+
+    @Test
+    void testNormalizeUri_malformedEscapeThrows() {
+        assertThrows(
+                IllegalArgumentException.class, () -> RequestUriUtils.normalizeUri("", "/%zz"));
+        assertThrows(
+                IllegalArgumentException.class, () -> RequestUriUtils.normalizeUri("", "/api%"));
+    }
+
+    @Test
+    void testEncodedApiPaths_areNeitherPublicNorFrontend() {
+        for (String uri :
+                new String[] {
+                    "/%61pi/v1/info/load/all", "/%61ctuator/prometheus", "/a%70i/x.png"
+                }) {
+            assertFalse(RequestUriUtils.isFrontendRoute("", uri), uri);
+            assertFalse(RequestUriUtils.isStaticResource("", uri), uri);
+            assertFalse(RequestUriUtils.isPublicAuthEndpoint(uri, ""), uri);
+            assertFalse(RequestUriUtils.isFrontendRoute("/app", "/app" + uri), uri);
+            assertFalse(RequestUriUtils.isStaticResource("/app", "/app" + uri), uri);
+            assertFalse(RequestUriUtils.isPublicAuthEndpoint("/app" + uri, "/app"), uri);
+        }
+    }
+
+    @Test
+    void testMalformedEscape_failsClosed() {
+        assertFalse(RequestUriUtils.isFrontendRoute("", "/%zz"));
+        assertFalse(RequestUriUtils.isStaticResource("", "/%zz.png"));
+        assertFalse(RequestUriUtils.isPublicAuthEndpoint("/login%zz", ""));
+        assertTrue(RequestUriUtils.isApiRequest("", "/%zz"));
+    }
+
+    @Test
+    void testIsApiRequest() {
+        assertTrue(RequestUriUtils.isApiRequest("", "/api/v1/info/load/all"));
+        assertTrue(RequestUriUtils.isApiRequest("", "/%61pi/v1/info/load/all"));
+        assertTrue(RequestUriUtils.isApiRequest("/app", "/app/a%70i/v1/x"));
+        assertFalse(RequestUriUtils.isApiRequest("", "/"));
+        assertFalse(RequestUriUtils.isApiRequest("", "/login"));
+        assertFalse(RequestUriUtils.isApiRequest("/app", "/app/files/abc"));
+    }
+
+    @Test
+    void testLegitimateRoutes_classifyAsBefore() {
+        for (String ctx : new String[] {"", "/app"}) {
+            assertTrue(RequestUriUtils.isFrontendRoute(ctx, ctx + "/"), ctx);
+            assertTrue(RequestUriUtils.isFrontendRoute(ctx, ctx + "/files/abc"), ctx);
+            assertTrue(RequestUriUtils.isFrontendRoute(ctx, ctx + "/processor"), ctx);
+            assertTrue(RequestUriUtils.isStaticResource(ctx, ctx + "/login"), ctx);
+            assertTrue(RequestUriUtils.isStaticResource(ctx, ctx + "/processor"), ctx);
+            assertTrue(RequestUriUtils.isPublicAuthEndpoint(ctx + "/login", ctx), ctx);
+            assertTrue(RequestUriUtils.isStaticResource(ctx, ctx + "/api/v1/info/status"), ctx);
+            assertFalse(RequestUriUtils.isFrontendRoute(ctx, ctx + "/api/v1/info/load/all"), ctx);
+            assertFalse(RequestUriUtils.isFrontendRoute(ctx, ctx + "/actuator/prometheus"), ctx);
+            assertFalse(
+                    RequestUriUtils.isPublicAuthEndpoint(ctx + "/api/v1/info/load/all", ctx), ctx);
+        }
     }
 }

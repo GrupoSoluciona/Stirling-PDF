@@ -1,13 +1,15 @@
 package stirling.software.SPDF.controller.api.misc;
 
 import java.io.IOException;
-import java.util.Calendar;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Map.Entry;
+import java.util.Set;
 
 import org.apache.pdfbox.cos.COSName;
 import org.apache.pdfbox.pdmodel.PDDocument;
 import org.apache.pdfbox.pdmodel.PDDocumentInformation;
+import org.springframework.core.io.Resource;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.WebDataBinder;
@@ -24,10 +26,14 @@ import stirling.software.SPDF.config.swagger.StandardPdfResponse;
 import stirling.software.SPDF.model.api.misc.MetadataRequest;
 import stirling.software.common.annotations.AutoJobPostMapping;
 import stirling.software.common.annotations.api.MiscApi;
+import stirling.software.common.enumeration.ResourceWeight;
+import stirling.software.common.model.tool.ToolFormat;
+import stirling.software.common.model.tool.ToolIO;
 import stirling.software.common.service.CustomPDFDocumentFactory;
 import stirling.software.common.service.PdfMetadataService;
 import stirling.software.common.util.GeneralUtils;
 import stirling.software.common.util.RegexPatternUtils;
+import stirling.software.common.util.TempFileManager;
 import stirling.software.common.util.WebResponseUtils;
 import stirling.software.common.util.propertyeditor.StringToMapPropertyEditor;
 
@@ -37,6 +43,7 @@ import stirling.software.common.util.propertyeditor.StringToMapPropertyEditor;
 public class MetadataController {
 
     private final CustomPDFDocumentFactory pdfDocumentFactory;
+    private final TempFileManager tempFileManager;
 
     private String checkUndefined(String entry) {
         // Check if the string is "undefined"
@@ -53,15 +60,37 @@ public class MetadataController {
         binder.registerCustomEditor(Map.class, "allRequestParams", new StringToMapPropertyEditor());
     }
 
-    @AutoJobPostMapping(consumes = MediaType.MULTIPART_FORM_DATA_VALUE, value = "/update-metadata")
+    private static final Set<String> STANDARD_METADATA_KEYS =
+            Set.of(
+                    "author",
+                    "creationdate",
+                    "creator",
+                    "keywords",
+                    "moddate",
+                    "modificationdate",
+                    "producer",
+                    "subject",
+                    "title",
+                    "trapped");
+
+    private static boolean isStandardMetadataKey(String key) {
+        return key != null && STANDARD_METADATA_KEYS.contains(key.toLowerCase(Locale.ROOT));
+    }
+
+    @AutoJobPostMapping(
+            consumes = MediaType.MULTIPART_FORM_DATA_VALUE,
+            value = "/update-metadata",
+            resourceWeight = ResourceWeight.SMALL_WEIGHT)
     @StandardPdfResponse
+    @ToolIO(produces = ToolFormat.PDF)
     @Operation(
-            summary = "Update metadata of a PDF file",
+            summary = "Update a PDF's metadata",
             description =
-                    "This endpoint allows you to update the metadata of a given PDF file. You can"
-                            + " add, modify, or delete standard and custom metadata fields. Input:PDF"
-                            + " Output:PDF Type:SISO")
-    public ResponseEntity<byte[]> metadata(@ModelAttribute MetadataRequest request)
+                    "Standard fields left out are cleared unless keepOmitted=true, so"
+                            + " otherwise send the current values of the others too (see"
+                            + " get-info-on-pdf). Dates use yyyy/MM/dd HH:mm:ss. deleteAll=true"
+                            + " removes all metadata.")
+    public ResponseEntity<Resource> metadata(@ModelAttribute MetadataRequest request)
             throws IOException {
 
         // Extract PDF file from the request object
@@ -69,6 +98,7 @@ public class MetadataController {
 
         // Extract metadata information
         boolean deleteAll = Boolean.TRUE.equals(request.getDeleteAll());
+        boolean keepOmitted = !deleteAll && Boolean.TRUE.equals(request.getKeepOmitted());
         String author = request.getAuthor();
         String creationDate = request.getCreationDate();
         String creator = request.getCreator();
@@ -100,6 +130,14 @@ public class MetadataController {
             subject = checkUndefined(subject);
             title = checkUndefined(title);
             trapped = checkUndefined(trapped);
+            if (keepOmitted) {
+                author = author != null ? author : info.getAuthor();
+                creator = creator != null ? creator : info.getCreator();
+                keywords = keywords != null ? keywords : info.getKeywords();
+                producer = producer != null ? producer : info.getProducer();
+                subject = subject != null ? subject : info.getSubject();
+                title = title != null ? title : info.getTitle();
+            }
 
             // If the "deleteAll" flag is set, remove all metadata from the document
             // information
@@ -128,15 +166,7 @@ public class MetadataController {
                 for (Entry<String, String> entry : allRequestParams.entrySet()) {
                     String key = entry.getKey();
                     // Check if the key is a standard metadata key
-                    if (!"Author".equalsIgnoreCase(key)
-                            && !"CreationDate".equalsIgnoreCase(key)
-                            && !"Creator".equalsIgnoreCase(key)
-                            && !"Keywords".equalsIgnoreCase(key)
-                            && !"modificationDate".equalsIgnoreCase(key)
-                            && !"Producer".equalsIgnoreCase(key)
-                            && !"Subject".equalsIgnoreCase(key)
-                            && !"Title".equalsIgnoreCase(key)
-                            && !"Trapped".equalsIgnoreCase(key)
+                    if (!isStandardMetadataKey(key)
                             && !key.contains("customKey")
                             && !key.contains("customValue")) {
                         info.setCustomMetadataValue(key, entry.getValue());
@@ -149,6 +179,10 @@ public class MetadataController {
                                                     .matcher(key)
                                                     .replaceAll(""));
                             String customKey = entry.getValue();
+                            if (isStandardMetadataKey(customKey)) {
+                                log.warn("Skipping custom key '{}': reserved name", customKey);
+                                continue;
+                            }
                             String customValue = allRequestParams.get("customValue" + number);
                             info.setCustomMetadataValue(customKey, customValue);
                         } catch (NumberFormatException e) {
@@ -159,27 +193,29 @@ public class MetadataController {
                     }
                 }
             }
-            // Set creation date using utility method
-            Calendar creationDateCal = PdfMetadataService.parseToCalendar(creationDate);
-            info.setCreationDate(creationDateCal);
-
-            // Set modification date using utility method
-            Calendar modificationDateCal = PdfMetadataService.parseToCalendar(modificationDate);
-            info.setModificationDate(modificationDateCal);
+            if (!keepOmitted || creationDate != null) {
+                info.setCreationDate(PdfMetadataService.parseToCalendar(creationDate));
+            }
+            if (!keepOmitted || modificationDate != null) {
+                info.setModificationDate(PdfMetadataService.parseToCalendar(modificationDate));
+            }
             info.setCreator(creator);
             info.setKeywords(keywords);
             info.setAuthor(author);
             info.setProducer(producer);
             info.setSubject(subject);
             info.setTitle(title);
-            info.setTrapped(trapped);
+            if (!keepOmitted || trapped != null) {
+                info.setTrapped(trapped);
+            }
 
             document.setDocumentInformation(info);
             return WebResponseUtils.pdfDocToWebResponse(
                     document,
                     GeneralUtils.removeExtension(
                                     Filenames.toSimpleFileName(pdfFile.getOriginalFilename()))
-                            + "_metadata.pdf");
+                            + ".pdf",
+                    tempFileManager);
         }
     }
 }

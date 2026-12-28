@@ -3,7 +3,6 @@ package stirling.software.proprietary.security.controller.api;
 import java.security.Principal;
 import java.time.LocalDateTime;
 import java.util.*;
-import java.util.stream.Collectors;
 
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
@@ -23,9 +22,11 @@ import stirling.software.proprietary.security.model.InviteToken;
 import stirling.software.proprietary.security.repository.InviteTokenRepository;
 import stirling.software.proprietary.security.repository.TeamRepository;
 import stirling.software.proprietary.security.service.EmailService;
-import stirling.software.proprietary.security.service.SaveUserRequest;
+import stirling.software.proprietary.security.service.InviteRedemptionService;
 import stirling.software.proprietary.security.service.TeamService;
 import stirling.software.proprietary.security.service.UserService;
+import stirling.software.proprietary.security.util.EmailAddresses;
+import stirling.software.proprietary.service.UserLicenseSettingsService;
 
 @InviteApi
 @Slf4j
@@ -37,6 +38,8 @@ public class InviteLinkController {
     private final UserService userService;
     private final ApplicationProperties applicationProperties;
     private final Optional<EmailService> emailService;
+    private final UserLicenseSettingsService userLicenseSettingsService;
+    private final InviteRedemptionService inviteRedemptionService;
 
     /**
      * Generate a new invite link (admin only)
@@ -50,7 +53,7 @@ public class InviteLinkController {
      * @param request The HTTP request
      * @return ResponseEntity with the invite link or error
      */
-    @PreAuthorize("hasRole('ROLE_ADMIN')")
+    @PreAuthorize("hasRole('ADMIN')")
     @PostMapping("/generate")
     public ResponseEntity<?> generateInviteLink(
             @RequestParam(name = "email", required = false) String email,
@@ -58,6 +61,7 @@ public class InviteLinkController {
             @RequestParam(name = "teamId", required = false) Long teamId,
             @RequestParam(name = "expiryHours", required = false) Integer expiryHours,
             @RequestParam(name = "sendEmail", defaultValue = "false") boolean sendEmail,
+            @RequestParam(name = "frontendBaseUrl", required = false) String frontendBaseUrl,
             Principal principal,
             HttpServletRequest request) {
 
@@ -70,8 +74,9 @@ public class InviteLinkController {
 
             // If email is provided, validate and check for conflicts
             if (email != null && !email.trim().isEmpty()) {
-                // Validate email format
-                if (!email.contains("@")) {
+                // The address becomes the account's username at redemption, so it has to be
+                // usable now: a link minted for "a@" only fails when someone tries to redeem it.
+                if (!EmailAddresses.isValidAccountAddress(email)) {
                     return ResponseEntity.status(HttpStatus.BAD_REQUEST)
                             .body(Map.of("error", "Invalid email address"));
                 }
@@ -95,10 +100,6 @@ public class InviteLinkController {
                                                     + " address"));
                 }
 
-                // If sendEmail is requested but no email provided, reject
-                if (sendEmail) {
-                    // Email will be sent
-                }
             } else {
                 // No email provided - this is a general invite link
                 email = null; // Ensure it's null, not empty string
@@ -110,24 +111,21 @@ public class InviteLinkController {
                 }
             }
 
-            // Check license limits
-            if (applicationProperties.getPremium().isEnabled()) {
-                long currentUserCount = userService.getTotalUsersCount();
-                long activeInvites = inviteTokenRepository.countActiveInvites(LocalDateTime.now());
-                int maxUsers = applicationProperties.getPremium().getMaxUsers();
+            long currentUserCount = userService.getTotalUsersCount();
+            long activeInvites = inviteTokenRepository.countActiveInvites(LocalDateTime.now());
+            int maxUsers = userLicenseSettingsService.calculateMaxAllowedUsers();
 
-                if (currentUserCount + activeInvites >= maxUsers) {
-                    return ResponseEntity.status(HttpStatus.BAD_REQUEST)
-                            .body(
-                                    Map.of(
-                                            "error",
-                                            "License limit reached ("
-                                                    + (currentUserCount + activeInvites)
-                                                    + "/"
-                                                    + maxUsers
-                                                    + " users). Contact your administrator to"
-                                                    + " upgrade your license."));
-                }
+            if (currentUserCount + activeInvites >= maxUsers) {
+                return ResponseEntity.status(HttpStatus.BAD_REQUEST)
+                        .body(
+                                Map.of(
+                                        "error",
+                                        "License limit reached ("
+                                                + (currentUserCount + activeInvites)
+                                                + "/"
+                                                + maxUsers
+                                                + " users). Contact your administrator to"
+                                                + " upgrade your license."));
             }
 
             // Validate role
@@ -146,14 +144,19 @@ public class InviteLinkController {
             Long effectiveTeamId = teamId;
             if (effectiveTeamId == null) {
                 Team defaultTeam =
-                        teamRepository.findByName(TeamService.DEFAULT_TEAM_NAME).orElse(null);
+                        teamRepository
+                                .findFirstByNameOrderByIdAsc(TeamService.DEFAULT_TEAM_NAME)
+                                .orElse(null);
                 if (defaultTeam != null) {
                     effectiveTeamId = defaultTeam.getId();
                 }
             } else {
                 Team selectedTeam = teamRepository.findById(effectiveTeamId).orElse(null);
-                if (selectedTeam != null
-                        && TeamService.INTERNAL_TEAM_NAME.equals(selectedTeam.getName())) {
+                if (selectedTeam == null) {
+                    return ResponseEntity.status(HttpStatus.BAD_REQUEST)
+                            .body(Map.of("error", "Team not found"));
+                }
+                if (TeamService.INTERNAL_TEAM_NAME.equals(selectedTeam.getName())) {
                     return ResponseEntity.status(HttpStatus.BAD_REQUEST)
                             .body(Map.of("error", "Cannot assign users to Internal team"));
                 }
@@ -180,19 +183,18 @@ public class InviteLinkController {
 
             inviteTokenRepository.save(inviteToken);
 
-            // Build invite URL
-            // Use configured frontend URL if available, otherwise fall back to backend URL
+            // Build invite URL: system.frontendUrl → caller's frontendBaseUrl → system.backendUrl →
+            // request URL
             String baseUrl;
             String configuredFrontendUrl = applicationProperties.getSystem().getFrontendUrl();
+            String configuredBackendUrl = applicationProperties.getSystem().getBackendUrl();
             if (configuredFrontendUrl != null && !configuredFrontendUrl.trim().isEmpty()) {
-                // Use configured frontend URL (remove trailing slash if present)
-                baseUrl =
-                        configuredFrontendUrl.endsWith("/")
-                                ? configuredFrontendUrl.substring(
-                                        0, configuredFrontendUrl.length() - 1)
-                                : configuredFrontendUrl;
+                baseUrl = configuredFrontendUrl.trim();
+            } else if (frontendBaseUrl != null && !frontendBaseUrl.trim().isEmpty()) {
+                baseUrl = frontendBaseUrl.trim();
+            } else if (configuredBackendUrl != null && !configuredBackendUrl.trim().isEmpty()) {
+                baseUrl = configuredBackendUrl.trim();
             } else {
-                // Fall back to backend URL from request
                 baseUrl =
                         request.getScheme()
                                 + "://"
@@ -201,7 +203,10 @@ public class InviteLinkController {
                                         ? ":" + request.getServerPort()
                                         : "");
             }
-            String inviteUrl = baseUrl + "/invite?token=" + token;
+            if (baseUrl.endsWith("/")) {
+                baseUrl = baseUrl.substring(0, baseUrl.length() - 1);
+            }
+            String inviteUrl = baseUrl + "/invite/" + token;
 
             log.info("Generated invite link for {} by {}", email, principal.getName());
 
@@ -256,7 +261,7 @@ public class InviteLinkController {
      *
      * @return List of active invite tokens
      */
-    @PreAuthorize("hasRole('ROLE_ADMIN')")
+    @PreAuthorize("hasRole('ADMIN')")
     @GetMapping("/list")
     public ResponseEntity<?> listInviteLinks() {
         try {
@@ -279,7 +284,7 @@ public class InviteLinkController {
                                                 "expiresAt", invite.getExpiresAt().toString());
                                         return inviteMap;
                                     })
-                            .collect(Collectors.toList());
+                            .toList();
 
             return ResponseEntity.ok(Map.of("invites", inviteList));
 
@@ -296,7 +301,7 @@ public class InviteLinkController {
      * @param inviteId The invite token ID to revoke
      * @return Success or error response
      */
-    @PreAuthorize("hasRole('ROLE_ADMIN')")
+    @PreAuthorize("hasRole('ADMIN')")
     @DeleteMapping("/revoke/{inviteId}")
     public ResponseEntity<?> revokeInviteLink(@PathVariable Long inviteId) {
         try {
@@ -323,14 +328,14 @@ public class InviteLinkController {
      *
      * @return Number of deleted tokens
      */
-    @PreAuthorize("hasRole('ROLE_ADMIN')")
+    @PreAuthorize("hasRole('ADMIN')")
     @PostMapping("/cleanup")
     public ResponseEntity<?> cleanupExpiredInvites() {
         try {
             List<InviteToken> expiredInvites =
                     inviteTokenRepository.findAll().stream()
                             .filter(invite -> !invite.isValid())
-                            .collect(Collectors.toList());
+                            .toList();
 
             int count = expiredInvites.size();
             inviteTokenRepository.deleteAll(expiredInvites);
@@ -358,27 +363,23 @@ public class InviteLinkController {
             Optional<InviteToken> inviteOpt = inviteTokenRepository.findByToken(token);
 
             if (inviteOpt.isEmpty()) {
-                return ResponseEntity.status(HttpStatus.NOT_FOUND)
-                        .body(Map.of("error", "Invalid invite link"));
+                return invalidInviteResponse();
             }
 
             InviteToken invite = inviteOpt.get();
 
             if (invite.isUsed()) {
-                return ResponseEntity.status(HttpStatus.GONE)
-                        .body(Map.of("error", "This invite link has already been used"));
+                return invalidInviteResponse();
             }
 
             if (invite.isExpired()) {
-                return ResponseEntity.status(HttpStatus.GONE)
-                        .body(Map.of("error", "This invite link has expired"));
+                return invalidInviteResponse();
             }
 
             // Check if user already exists (only if email is pre-set)
             if (invite.getEmail() != null
                     && userService.usernameExistsIgnoreCase(invite.getEmail())) {
-                return ResponseEntity.status(HttpStatus.CONFLICT)
-                        .body(Map.of("error", "User already exists"));
+                return invalidInviteResponse();
             }
 
             Map<String, Object> response = new HashMap<>();
@@ -391,8 +392,7 @@ public class InviteLinkController {
 
         } catch (Exception e) {
             log.error("Failed to validate invite token: {}", e.getMessage(), e);
-            return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR)
-                    .body(Map.of("error", "Failed to validate invite link"));
+            return invalidInviteResponse();
         }
     }
 
@@ -419,20 +419,17 @@ public class InviteLinkController {
             Optional<InviteToken> inviteOpt = inviteTokenRepository.findByToken(token);
 
             if (inviteOpt.isEmpty()) {
-                return ResponseEntity.status(HttpStatus.NOT_FOUND)
-                        .body(Map.of("error", "Invalid invite link"));
+                return invalidInviteResponse();
             }
 
             InviteToken invite = inviteOpt.get();
 
             if (invite.isUsed()) {
-                return ResponseEntity.status(HttpStatus.GONE)
-                        .body(Map.of("error", "This invite link has already been used"));
+                return invalidInviteResponse();
             }
 
             if (invite.isExpired()) {
-                return ResponseEntity.status(HttpStatus.GONE)
-                        .body(Map.of("error", "This invite link has expired"));
+                return invalidInviteResponse();
             }
 
             // Determine the email to use
@@ -443,35 +440,51 @@ public class InviteLinkController {
                     return ResponseEntity.status(HttpStatus.BAD_REQUEST)
                             .body(Map.of("error", "Email address is required"));
                 }
-
-                // Validate email format
-                if (!email.contains("@")) {
-                    return ResponseEntity.status(HttpStatus.BAD_REQUEST)
-                            .body(Map.of("error", "Invalid email address"));
-                }
-
-                effectiveEmail = email.trim().toLowerCase();
+                effectiveEmail = email;
             }
+
+            // Preset addresses on older invites were never validated, so check both sources
+            if (!EmailAddresses.isValidAccountAddress(effectiveEmail)) {
+                return ResponseEntity.status(HttpStatus.BAD_REQUEST)
+                        .body(Map.of("error", "Invalid email address"));
+            }
+            effectiveEmail = effectiveEmail.trim().toLowerCase(Locale.ROOT);
 
             // Check if user already exists
             if (userService.usernameExistsIgnoreCase(effectiveEmail)) {
-                return ResponseEntity.status(HttpStatus.CONFLICT)
-                        .body(Map.of("error", "User already exists"));
+                return invalidInviteResponse();
             }
 
-            // Create the user account
-            SaveUserRequest.Builder builder =
-                    SaveUserRequest.builder()
-                            .username(effectiveEmail)
-                            .password(password)
-                            .teamId(invite.getTeamId())
-                            .role(invite.getRole());
-            userService.saveUserCore(builder.build());
+            // The team may have been deleted since the invite was issued
+            if (invite.getTeamId() != null && !teamRepository.existsById(invite.getTeamId())) {
+                return ResponseEntity.status(HttpStatus.BAD_REQUEST)
+                        .body(Map.of("error", "Team not found"));
+            }
 
-            // Mark invite as used
-            invite.setUsed(true);
-            invite.setUsedAt(LocalDateTime.now());
-            inviteTokenRepository.save(invite);
+            // Re-check the licence limit at redemption. The check when the link was generated
+            // counted the invites outstanding at that moment; users can have been added since, and
+            // a link issued while slots were free must not be able to create the user over the cap.
+            if (userLicenseSettingsService.wouldExceedLimit(1)) {
+                int maxUsers = userLicenseSettingsService.calculateMaxAllowedUsers();
+                log.warn(
+                        "Invite redemption refused for {}: licence limit of {} users reached",
+                        effectiveEmail,
+                        maxUsers);
+                return ResponseEntity.status(HttpStatus.CONFLICT)
+                        .body(
+                                Map.of(
+                                        "error",
+                                        "This workspace has reached its limit of "
+                                                + maxUsers
+                                                + " users. Ask an administrator to add capacity,"
+                                                + " then use this link again."));
+            }
+
+            // Consume the token and create the account together, so two redemptions racing on
+            // one single-use link cannot both produce an account.
+            if (!inviteRedemptionService.redeem(invite, effectiveEmail, password)) {
+                return invalidInviteResponse();
+            }
 
             log.info(
                     "User account created via invite link: {} with role: {}",
@@ -484,7 +497,12 @@ public class InviteLinkController {
         } catch (Exception e) {
             log.error("Failed to accept invite: {}", e.getMessage(), e);
             return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR)
-                    .body(Map.of("error", "Failed to create account: " + e.getMessage()));
+                    .body(Map.of("error", "Failed to create account"));
         }
+    }
+
+    private ResponseEntity<Map<String, String>> invalidInviteResponse() {
+        return ResponseEntity.status(HttpStatus.NOT_FOUND)
+                .body(Map.of("error", "Invalid invite link"));
     }
 }

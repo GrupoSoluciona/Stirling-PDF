@@ -3,7 +3,10 @@ package stirling.software.SPDF.exception;
 import java.io.IOException;
 import java.net.URI;
 import java.time.Instant;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
+import java.util.Set;
 
 import org.springframework.context.MessageSource;
 import org.springframework.context.i18n.LocaleContextHolder;
@@ -21,7 +24,9 @@ import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
 import org.springframework.web.multipart.MaxUploadSizeExceededException;
 import org.springframework.web.multipart.support.MissingServletRequestPartException;
+import org.springframework.web.server.ResponseStatusException;
 import org.springframework.web.servlet.NoHandlerFoundException;
+import org.springframework.web.servlet.resource.NoResourceFoundException;
 
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
@@ -32,6 +37,8 @@ import lombok.extern.slf4j.Slf4j;
 import stirling.software.common.util.ExceptionUtils;
 import stirling.software.common.util.ExceptionUtils.*;
 import stirling.software.common.util.RegexPatternUtils;
+
+import tools.jackson.databind.ObjectMapper;
 
 /**
  * Returns RFC 7807 Problem Details for HTTP APIs, ensuring consistent error responses across the
@@ -190,6 +197,38 @@ public class GlobalExceptionHandler {
         return problemDetail;
     }
 
+    // Peer-gone connector exceptions by simple name (no container on the classpath); bare
+    // java.io.EOFException is left out because PDFBox throws it for truncated user input.
+    private static final Set<String> CLIENT_DISCONNECT_TYPE_NAMES =
+            Set.of(
+                    "AbortedException",
+                    "ClientAbortException",
+                    "EofException",
+                    "AsyncRequestNotUsableException");
+
+    // Broken pipe, reset or mid-write idle timeout: no point serialising a body to a closed socket.
+    private static Throwable clientDisconnectCause(IOException ex) {
+        // Walk the causal chain - Jetty/Tomcat may wrap the low-level SocketException
+        Throwable current = ex;
+        // Bounded so a cyclic cause chain cannot spin forever
+        for (int depth = 0; current != null && depth < 32; depth++) {
+            if (CLIENT_DISCONNECT_TYPE_NAMES.contains(current.getClass().getSimpleName())) {
+                return current;
+            }
+            String msg = current.getMessage();
+            if (msg != null) {
+                String lower = msg.toLowerCase(Locale.ROOT);
+                if (lower.contains("broken pipe")
+                        || lower.contains("connection reset")
+                        || lower.contains("an established connection was aborted")) {
+                    return current;
+                }
+            }
+            current = current.getCause();
+        }
+        return null;
+    }
+
     /**
      * Helper method to create a standardized ProblemDetail response for exceptions with error
      * codes.
@@ -326,6 +365,48 @@ public class GlobalExceptionHandler {
     }
 
     /**
+     * Handle a document that failed the compliance standard it was checked against.
+     *
+     * @param ex the ComplianceNotMetException
+     * @param request the HTTP servlet request
+     * @return ProblemDetail with HTTP 422 UNPROCESSABLE_ENTITY: the request was understood and the
+     *     service worked, the document simply does not meet the standard
+     */
+    @ExceptionHandler(ComplianceNotMetException.class)
+    public ResponseEntity<ProblemDetail> handleComplianceNotMet(
+            ComplianceNotMetException ex, HttpServletRequest request) {
+        logException("warn", "Compliance", request, ex, ex.getErrorCode());
+
+        String title =
+                getLocalizedMessage(
+                        "error.complianceNotMet.title", ErrorTitles.COMPLIANCE_NOT_MET_DEFAULT);
+        return createProblemDetailResponse(
+                ex, HttpStatus.UNPROCESSABLE_ENTITY, ErrorTypes.COMPLIANCE_NOT_MET, title, request);
+    }
+
+    /**
+     * Handle a damaged document that every available repair tool has declined.
+     *
+     * @param ex the PdfUnrepairableException
+     * @param request the HTTP servlet request
+     * @return ProblemDetail with HTTP 422 UNPROCESSABLE_ENTITY: the request was understood and the
+     *     tools ran, the document is simply beyond repair
+     */
+    @ExceptionHandler(PdfUnrepairableException.class)
+    public ResponseEntity<ProblemDetail> handlePdfUnrepairable(
+            PdfUnrepairableException ex, HttpServletRequest request) {
+        // A verdict on the document, not a fault on this server: without its own handler it fell to
+        // the catch-all, which answers 500 and logs at ERROR, so every refusal read as an outage.
+        logException("warn", "PDF Unrepairable", request, ex, ex.getErrorCode());
+
+        String title =
+                getLocalizedMessage(
+                        "error.pdfUnrepairable.title", ErrorTitles.PDF_UNREPAIRABLE_DEFAULT);
+        return createProblemDetailResponse(
+                ex, HttpStatus.UNPROCESSABLE_ENTITY, ErrorTypes.PDF_UNREPAIRABLE, title, request);
+    }
+
+    /**
      * Handle FFmpeg dependency missing errors when media conversion endpoints are invoked.
      *
      * @param ex the FfmpegRequiredException
@@ -342,6 +423,21 @@ public class GlobalExceptionHandler {
                         "error.ffmpegRequired.title", ErrorTitles.FFMPEG_REQUIRED_DEFAULT);
         return createProblemDetailResponse(
                 ex, HttpStatus.SERVICE_UNAVAILABLE, ErrorTypes.FFMPEG_REQUIRED, title, request);
+    }
+
+    /**
+     * A tool or runtime the deployment lacks: the FFmpeg case generalised. 503, not 500, because
+     * only the server is missing something and retries fail until it is installed.
+     */
+    @ExceptionHandler(ToolRequiredException.class)
+    public ResponseEntity<ProblemDetail> handleToolRequired(
+            ToolRequiredException ex, HttpServletRequest request) {
+        logException("warn", "Required tool unavailable", request, ex, ex.getErrorCode());
+
+        String title =
+                getLocalizedMessage("error.toolRequired.title", ErrorTitles.TOOL_REQUIRED_DEFAULT);
+        return createProblemDetailResponse(
+                ex, HttpStatus.SERVICE_UNAVAILABLE, ErrorTypes.TOOL_REQUIRED, title, request);
     }
 
     /**
@@ -465,6 +561,18 @@ public class GlobalExceptionHandler {
      * @param request the HTTP servlet request
      * @return ProblemDetail with HTTP 400 BAD_REQUEST
      */
+    @ExceptionHandler(DecodedStreamTooLargeException.class)
+    public ResponseEntity<ProblemDetail> handleDecodedStreamTooLarge(
+            DecodedStreamTooLargeException ex, HttpServletRequest request) {
+        logException("warn", "Decoded stream too large", request, ex, ex.getErrorCode());
+        String title =
+                getLocalizedMessage(
+                        "error.decodedStreamTooLarge.title",
+                        ErrorTitles.DECODED_STREAM_TOO_LARGE_DEFAULT);
+        return createProblemDetailResponse(
+                ex, HttpStatus.BAD_REQUEST, ErrorTypes.DECODED_STREAM_TOO_LARGE, title, request);
+    }
+
     @ExceptionHandler(BaseValidationException.class)
     public ResponseEntity<ProblemDetail> handleValidation(
             BaseValidationException ex, HttpServletRequest request) {
@@ -525,6 +633,10 @@ public class GlobalExceptionHandler {
                 getLocalizedMessage(
                         "error.validation.title", ErrorTitles.REQUEST_VALIDATION_FAILED_DEFAULT);
         String detail = getLocalizedMessage("error.validation.detail", "Validation failed");
+        // Clients that read only the detail (MCP, API callers) still learn which fields failed.
+        if (!errors.isEmpty()) {
+            detail = detail + ": " + String.join("; ", errors);
+        }
 
         ProblemDetail problemDetail =
                 createBaseProblemDetail(HttpStatus.BAD_REQUEST, detail, request);
@@ -654,7 +766,7 @@ public class GlobalExceptionHandler {
      *
      * @param ex the MaxUploadSizeExceededException
      * @param request the HTTP servlet request
-     * @return ProblemDetail with HTTP 413 PAYLOAD_TOO_LARGE
+     * @return ProblemDetail with HTTP 413 CONTENT_TOO_LARGE
      */
     @ExceptionHandler(MaxUploadSizeExceededException.class)
     public ResponseEntity<ProblemDetail> handleMaxUploadSize(
@@ -678,7 +790,7 @@ public class GlobalExceptionHandler {
                 getLocalizedMessage("error.fileTooLarge.title", ErrorTitles.FILE_TOO_LARGE_DEFAULT);
 
         ProblemDetail problemDetail =
-                createBaseProblemDetail(HttpStatus.PAYLOAD_TOO_LARGE, message, request);
+                createBaseProblemDetail(HttpStatus.CONTENT_TOO_LARGE, message, request);
         problemDetail.setType(URI.create(ErrorTypes.FILE_TOO_LARGE));
         problemDetail.setTitle(title);
         problemDetail.setProperty("title", title); // Ensure serialization
@@ -696,7 +808,7 @@ public class GlobalExceptionHandler {
         problemDetail.setProperty(
                 "actionRequired", "Reduce the file size to be within the upload limit.");
 
-        return ResponseEntity.status(HttpStatus.PAYLOAD_TOO_LARGE)
+        return ResponseEntity.status(HttpStatus.CONTENT_TOO_LARGE)
                 .contentType(PROBLEM_JSON)
                 .body(problemDetail);
     }
@@ -841,21 +953,24 @@ public class GlobalExceptionHandler {
         response.setContentType("application/problem+json");
         response.setCharacterEncoding("UTF-8");
 
-        String errorJson =
-                String.format(
-                        """
-                {
-                    "type": "about:blank",
-                    "title": "Not Acceptable",
-                    "status": 406,
-                    "detail": "The requested resource could not be returned in an acceptable format. Error responses are returned as JSON.",
-                    "instance": "%s",
-                    "timestamp": "%s",
-                    "hints": ["Error responses are always returned as application/json or application/problem+json", "Set Accept header to include application/json for proper error handling"]
-                }
-                """,
-                        request.getRequestURI(), Instant.now().toString());
+        // Use ObjectMapper to properly escape JSON values and prevent XSS
+        ObjectMapper mapper = new ObjectMapper();
+        java.util.Map<String, Object> errorMap = new LinkedHashMap<>();
+        errorMap.put("type", "about:blank");
+        errorMap.put("title", "Not Acceptable");
+        errorMap.put("status", 406);
+        errorMap.put(
+                "detail",
+                "The requested resource could not be returned in an acceptable format. Error responses are returned as JSON.");
+        errorMap.put("instance", request.getRequestURI());
+        errorMap.put("timestamp", Instant.now().toString());
+        errorMap.put(
+                "hints",
+                java.util.Arrays.asList(
+                        "Error responses are always returned as application/json or application/problem+json",
+                        "Set Accept header to include application/json for proper error handling"));
 
+        String errorJson = mapper.writeValueAsString(errorMap);
         response.getWriter().write(errorJson);
         response.getWriter().flush();
     }
@@ -961,6 +1076,49 @@ public class GlobalExceptionHandler {
                 .body(problemDetail);
     }
 
+    /** Unmapped path → clean 404 instead of falling through to the generic 500 catch-all. */
+    @ExceptionHandler(NoResourceFoundException.class)
+    public ResponseEntity<ProblemDetail> handleNoResourceFound(
+            NoResourceFoundException ex, HttpServletRequest request) {
+        // /api/* miss = likely missing controller (operator-relevant); other paths = favicons,
+        // robots.txt, scanner noise. Demote the latter so prod logs aren't flooded.
+        String uri = request.getRequestURI();
+        if (uri != null && uri.startsWith("/api/")) {
+            log.warn("No resource at {}: {}", uri, ex.getMessage());
+        } else {
+            log.debug("No resource at {}: {}", uri, ex.getMessage());
+        }
+
+        String title = getLocalizedMessage("error.notFound.title", ErrorTitles.NOT_FOUND_DEFAULT);
+        String detail =
+                getLocalizedMessage(
+                        "error.notFound.detail",
+                        String.format(
+                                "No endpoint found for %s %s",
+                                request.getMethod(), request.getRequestURI()),
+                        request.getMethod(),
+                        request.getRequestURI());
+
+        ProblemDetail problemDetail =
+                createBaseProblemDetail(HttpStatus.NOT_FOUND, detail, request);
+        problemDetail.setType(URI.create(ErrorTypes.NOT_FOUND));
+        problemDetail.setTitle(title);
+        problemDetail.setProperty("title", title);
+        problemDetail.setProperty("method", request.getMethod());
+        addStandardHints(
+                problemDetail,
+                "error.notFound.hints",
+                List.of(
+                        "Verify the URL path and HTTP method are correct.",
+                        "Check the API base path and version if applicable.",
+                        "Ensure there are no typos in the endpoint path."));
+        problemDetail.setProperty("actionRequired", "Use a valid endpoint URL and method.");
+
+        return ResponseEntity.status(HttpStatus.NOT_FOUND)
+                .contentType(PROBLEM_JSON)
+                .body(problemDetail);
+    }
+
     /**
      * Handle IllegalArgumentException.
      *
@@ -1009,16 +1167,62 @@ public class GlobalExceptionHandler {
      * @param request the HTTP servlet request
      * @return ProblemDetail with appropriate HTTP status
      */
+    /**
+     * Handle ResponseStatusException explicitly so its embedded HTTP status reaches the client
+     * instead of being swallowed by the {@code RuntimeException} catch-all (which would downgrade
+     * every controller-thrown 400/404/409 to a generic 500). Folder/file storage controllers and
+     * any other code that throws {@code ResponseStatusException} relies on this handler taking
+     * precedence.
+     */
+    @ExceptionHandler(ResponseStatusException.class)
+    public ResponseEntity<ProblemDetail> handleResponseStatusException(
+            ResponseStatusException ex, HttpServletRequest request) {
+        HttpStatus status =
+                HttpStatus.resolve(ex.getStatusCode().value()) != null
+                        ? HttpStatus.valueOf(ex.getStatusCode().value())
+                        : HttpStatus.INTERNAL_SERVER_ERROR;
+        String reason = ex.getReason() != null ? ex.getReason() : status.getReasonPhrase();
+        ProblemDetail problemDetail = createBaseProblemDetail(status, reason, request);
+        problemDetail.setType(URI.create("/errors/" + status.value()));
+        problemDetail.setTitle(status.getReasonPhrase());
+        problemDetail.setProperty("title", status.getReasonPhrase());
+        // 5xx is operator-relevant; 4xx is a normal client-rejection - log at the right level.
+        if (status.is5xxServerError()) {
+            log.error(
+                    "ResponseStatusException {} at {}: {}",
+                    status.value(),
+                    request.getRequestURI(),
+                    reason,
+                    ex);
+        } else {
+            log.debug(
+                    "ResponseStatusException {} at {}: {}",
+                    status.value(),
+                    request.getRequestURI(),
+                    reason);
+        }
+        return ResponseEntity.status(status).contentType(PROBLEM_JSON).body(problemDetail);
+    }
+
     @ExceptionHandler(RuntimeException.class)
     public ResponseEntity<ProblemDetail> handleRuntimeException(
             RuntimeException ex, HttpServletRequest request) {
 
-        // Check if this RuntimeException wraps a typed exception from job execution
+        // Check if this RuntimeException wraps a typed exception from job execution.
+        //
+        // Must stay in step with the @ExceptionHandler methods above: Spring resolves on the type
+        // thrown, so a wrapped exception reaches this handler and never theirs. A subtype missing
+        // from this ladder falls to handleBaseApp, and the same failure answers 500 when it came
+        // through a job and its own status when it did not.
         Throwable cause = ex.getCause();
         if (cause instanceof BaseAppException appEx) {
             // Delegate to specific BaseAppException handlers
             if (appEx instanceof PdfPasswordException) {
                 return handlePdfPassword((PdfPasswordException) appEx, request);
+            } else if (appEx instanceof ComplianceNotMetException complianceEx) {
+                return handleComplianceNotMet(complianceEx, request);
+            } else if (appEx instanceof PdfUnrepairableException unrepairableEx) {
+                return handlePdfUnrepairable(unrepairableEx, request);
             } else if (appEx instanceof PdfCorruptedException
                     || appEx instanceof PdfEncryptionException
                     || appEx instanceof OutOfMemoryDpiException) {
@@ -1027,6 +1231,8 @@ public class GlobalExceptionHandler {
                 return handleGhostscriptException((GhostscriptException) appEx, request);
             } else if (appEx instanceof FfmpegRequiredException) {
                 return handleFfmpegRequired((FfmpegRequiredException) appEx, request);
+            } else if (appEx instanceof ToolRequiredException toolEx) {
+                return handleToolRequired(toolEx, request);
             } else {
                 return handleBaseApp(appEx, request);
             }
@@ -1039,6 +1245,8 @@ public class GlobalExceptionHandler {
             } else {
                 return handleValidation(valEx, request);
             }
+        } else if (cause instanceof DecodedStreamTooLargeException tooLarge) {
+            return handleDecodedStreamTooLarge(tooLarge, request);
         } else if (cause instanceof IOException) {
             // Unwrap and handle IOException (may contain PDF-specific errors)
             return handleIOException((IOException) cause, request);
@@ -1106,6 +1314,17 @@ public class GlobalExceptionHandler {
     @ExceptionHandler(IOException.class)
     public ResponseEntity<ProblemDetail> handleIOException(
             IOException ex, HttpServletRequest request) {
+
+        // The client is gone and the Content-Type may already be committed (e.g. image/png),
+        // so writing a ProblemDetail would fail; log at WARN and return an empty body.
+        Throwable disconnect = clientDisconnectCause(ex);
+        if (disconnect != null) {
+            log.warn(
+                    "Client disconnected at {}: {}",
+                    request.getRequestURI(),
+                    disconnect.getMessage());
+            return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).build();
+        }
 
         // Check if this is a PDF-specific error and wrap it appropriately
         IOException processedException =
@@ -1318,7 +1537,9 @@ public class GlobalExceptionHandler {
         static final String PDF_PASSWORD = "/errors/pdf-password";
         static final String GHOSTSCRIPT = "/errors/ghostscript";
         static final String FFMPEG_REQUIRED = "/errors/ffmpeg-required";
+        static final String TOOL_REQUIRED = "/errors/tool-required";
         static final String OUT_OF_MEMORY_DPI = "/errors/out-of-memory-dpi";
+        static final String DECODED_STREAM_TOO_LARGE = "/errors/decoded-stream-too-large";
         static final String PDF_CORRUPTED = "/errors/pdf-corrupted";
         static final String PDF_ENCRYPTION = "/errors/pdf-encryption";
         static final String APP_ERROR = "/errors/app-error";
@@ -1337,6 +1558,8 @@ public class GlobalExceptionHandler {
         static final String NOT_FOUND = "/errors/not-found";
         static final String INVALID_ARGUMENT = "/errors/invalid-argument";
         static final String IO_ERROR = "/errors/io-error";
+        static final String COMPLIANCE_NOT_MET = "/errors/compliance-not-met";
+        static final String PDF_UNREPAIRABLE = "/errors/pdf-unrepairable";
         static final String UNEXPECTED = "/errors/unexpected";
     }
 
@@ -1345,10 +1568,14 @@ public class GlobalExceptionHandler {
         static final String PDF_PASSWORD_DEFAULT = "PDF Password Required";
         static final String GHOSTSCRIPT_DEFAULT = "Ghostscript Processing Error";
         static final String FFMPEG_REQUIRED_DEFAULT = "FFmpeg Required";
+        static final String TOOL_REQUIRED_DEFAULT = "Required Tool Not Installed";
         static final String OUT_OF_MEMORY_DPI_DEFAULT = "Insufficient Memory for Image Rendering";
+        static final String DECODED_STREAM_TOO_LARGE_DEFAULT = "Content Too Large to Decompress";
         static final String PDF_CORRUPTED_DEFAULT = "PDF File Corrupted";
         static final String PDF_ENCRYPTION_DEFAULT = "PDF Encryption Error";
         static final String APPLICATION_DEFAULT = "Application Error";
+        static final String COMPLIANCE_NOT_MET_DEFAULT = "Compliance Standard Not Met";
+        static final String PDF_UNREPAIRABLE_DEFAULT = "PDF Could Not Be Repaired";
         static final String CBR_FORMAT_DEFAULT = "Invalid CBR File Format";
         static final String CBZ_FORMAT_DEFAULT = "Invalid CBZ File Format";
         static final String EML_FORMAT_DEFAULT = "Invalid EML File Format";

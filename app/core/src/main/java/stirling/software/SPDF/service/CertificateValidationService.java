@@ -115,9 +115,11 @@ public class CertificateValidationService {
             log.info("Enabled AIA certificate fetching and revocation checking");
         }
 
-        // Trust only what we explicitly opt into:
+        // Trust only what we explicitly opt into. Desktop follows the same flags as the server -
+        // our own signing cert is trusted via serverAsAnchor, not by force-loading every system CA.
         if (validation.getTrust().isServerAsAnchor()) loadServerCertAsAnchor();
         if (validation.getTrust().isUseSystemTrust()) loadJavaSystemTrustStore();
+        if (validation.getTrust().trustsOSRoots()) loadOSTrustStore();
         if (validation.getTrust().isUseMozillaBundle()) loadBundledMozillaCACerts();
         if (validation.getTrust().isUseAATL()) loadAATLCertificates();
         if (validation.getTrust().isUseEUTL()) loadEUTLCertificates();
@@ -382,13 +384,13 @@ public class CertificateValidationService {
     // ==================== Trust Store Loading ====================
 
     /**
-     * Load certificates from Java's system trust store (cacerts). On Windows, this includes
-     * certificates from the Windows trust store. This provides maximum compatibility with what
-     * browsers and OS trust.
+     * Load CA certificates from the Java runtime's bundled trust store (cacerts). This is not the
+     * operating system's store: roots deployed by Group Policy, Intune or MDM come from {@link
+     * #loadOSTrustStore()}.
      */
     private void loadJavaSystemTrustStore() {
         try {
-            log.info("Loading certificates from Java system trust store");
+            log.debug("Loading certificates from Java system trust store");
 
             // Get default trust manager factory
             TrustManagerFactory tmf =
@@ -410,10 +412,34 @@ public class CertificateValidationService {
                 }
             }
 
-            log.info("Loaded {} CA certificates from Java system trust store", loadedCount);
+            log.debug("Loaded {} CA certificates from Java system trust store", loadedCount);
         } catch (Exception e) {
             log.error("Failed to load Java system trust store: {}", e.getMessage(), e);
         }
+    }
+
+    /**
+     * Trust the roots the operating system trusts, as Acrobat does with Windows integration on.
+     * Self-signed entries are kept even without a CA flag because legacy v1 roots carry none.
+     */
+    void loadOSTrustStore() {
+        loadOSTrustAnchors(OsTrustStore.load(System.getProperty("os.name")));
+    }
+
+    void loadOSTrustAnchors(List<X509Certificate> certs) {
+        int loadedCount = 0;
+        for (X509Certificate cert : certs) {
+            if (!isCA(cert) && !isSelfSigned(cert)) {
+                continue;
+            }
+            try {
+                signingTrustAnchors.setCertificateEntry("os-" + sha256Fingerprint(cert), cert);
+                loadedCount++;
+            } catch (Exception e) {
+                log.debug("Skipping OS trust certificate: {}", e.getMessage());
+            }
+        }
+        log.info("Loaded {} operating system trust anchors", loadedCount);
     }
 
     /**
@@ -423,11 +449,12 @@ public class CertificateValidationService {
      */
     private void loadBundledMozillaCACerts() {
         try {
-            log.info("Loading bundled Mozilla CA certificates from resources");
+            log.debug("Loading bundled Mozilla CA certificates from resources");
             try (InputStream certStream =
                     getClass().getClassLoader().getResourceAsStream("certs/cacert.pem")) {
                 if (certStream == null) {
-                    log.warn("Bundled Mozilla CA certificate file not found in resources");
+                    log.debug(
+                            "Bundled Mozilla CA certificate file not found in resources — using Java system trust store only");
                     return;
                 }
 
@@ -611,9 +638,11 @@ public class CertificateValidationService {
      */
     private int parseSecuritySettingsXML(InputStream xmlStream) throws Exception {
         DocumentBuilderFactory factory = DocumentBuilderFactory.newInstance();
+        factory.setFeature(javax.xml.XMLConstants.FEATURE_SECURE_PROCESSING, true);
         factory.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true);
         factory.setFeature("http://xml.org/sax/features/external-general-entities", false);
         factory.setFeature("http://xml.org/sax/features/external-parameter-entities", false);
+        factory.setFeature("http://apache.org/xml/features/nonvalidating/load-external-dtd", false);
         factory.setXIncludeAware(false);
         factory.setExpandEntityReferences(false);
 
@@ -837,9 +866,11 @@ public class CertificateValidationService {
         DocumentBuilderFactory factory = DocumentBuilderFactory.newInstance();
         factory.setNamespaceAware(true);
         // Secure processing hardening
+        factory.setFeature(javax.xml.XMLConstants.FEATURE_SECURE_PROCESSING, true);
         factory.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true);
         factory.setFeature("http://xml.org/sax/features/external-general-entities", false);
         factory.setFeature("http://xml.org/sax/features/external-parameter-entities", false);
+        factory.setFeature("http://apache.org/xml/features/nonvalidating/load-external-dtd", false);
         factory.setXIncludeAware(false);
         factory.setExpandEntityReferences(false);
         return factory;

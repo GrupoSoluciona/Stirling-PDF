@@ -4,7 +4,6 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.Paths;
 import java.nio.file.StandardCopyOption;
 import java.util.HashMap;
 import java.util.Map;
@@ -40,7 +39,7 @@ import stirling.software.proprietary.security.configuration.ee.LicenseKeyChecker
 @RestController
 @Slf4j
 @RequestMapping("/api/v1/admin")
-@PreAuthorize("hasRole('ROLE_ADMIN')")
+@PreAuthorize("hasRole('ADMIN')")
 @Tag(name = "Admin License Management", description = "Admin-only License Management APIs")
 public class AdminLicenseController {
 
@@ -153,18 +152,23 @@ public class AdminLicenseController {
     }
 
     /**
-     * Resync the current license with Keygen. This endpoint re-validates the existing license key
-     * and updates the max users setting. Used after subscription upgrades to sync the new license
-     * limits.
+     * Re-reads everything that decides this instance's tier: the linked cloud team's plan, fetched
+     * fresh rather than from cache, and the licence key if one is installed.
+     *
+     * <p>Deliberately does not require a licence key. A Team plan is bought on a SaaS account and
+     * issues no key, so a key check here would reject the one customer this path exists for and
+     * leave their purchase waiting for the next daily sync.
      *
      * @return Response with updated license information
      */
     @PostMapping("/license/resync")
     @Operation(
-            summary = "Resync license with Keygen",
+            summary = "Resync entitlements",
             description =
-                    "Re-validates the existing license key with Keygen and updates local settings."
-                            + " Used after subscription upgrades.")
+                    "Re-reads what decides this instance's tier: the linked cloud team's plan,"
+                            + " fetched fresh rather than from cache, and the licence key if one is"
+                            + " installed. Used after a purchase, and as the recovery when the"
+                            + " automatic check has not caught up.")
     public ResponseEntity<Map<String, Object>> resyncLicense() {
         try {
             if (licenseKeyChecker == null) {
@@ -172,15 +176,8 @@ public class AdminLicenseController {
                         .body(Map.of("success", false, "error", "License checker not available"));
             }
 
-            String currentKey = applicationProperties.getPremium().getKey();
-            if (currentKey == null || currentKey.trim().isEmpty()) {
-                return ResponseEntity.badRequest()
-                        .body(Map.of("success", false, "error", "No license key configured"));
-            }
+            log.info("Resyncing entitlements");
 
-            log.info("Resyncing license with Keygen");
-
-            // Re-validate license and sync settings
             licenseKeyChecker.resyncLicense();
 
             // Get updated license status
@@ -191,6 +188,12 @@ public class AdminLicenseController {
             response.put("success", true);
             response.put("licenseType", license.name());
             response.put("enabled", premium.isEnabled());
+            response.put(
+                    "linkedTeamUsers",
+                    licenseKeyChecker == null ? null : licenseKeyChecker.linkedTeamUsers());
+            response.put(
+                    "maxAllowedUsers",
+                    licenseKeyChecker == null ? null : licenseKeyChecker.maxAllowedUsers());
             response.put("maxUsers", premium.getMaxUsers());
             response.put("message", "License resynced successfully");
 
@@ -237,7 +240,17 @@ public class AdminLicenseController {
 
             ApplicationProperties.Premium premium = applicationProperties.getPremium();
             response.put("enabled", premium.isEnabled());
+            response.put(
+                    "linkedTeamUsers",
+                    licenseKeyChecker == null ? null : licenseKeyChecker.linkedTeamUsers());
+            response.put(
+                    "maxAllowedUsers",
+                    licenseKeyChecker == null ? null : licenseKeyChecker.maxAllowedUsers());
             response.put("maxUsers", premium.getMaxUsers());
+            // Presentation only, so the plan page can say "2 servers, 100 users each" rather than a
+            // bare 200. Both are 0 on a licence issued before the cap.
+            response.put("serverQuantity", premium.getServerQuantity());
+            response.put("userBlockSize", premium.getUserBlockSize());
             response.put("hasKey", premium.getKey() != null && !premium.getKey().trim().isEmpty());
 
             // Include license key for upgrades (admin-only endpoint)
@@ -329,7 +342,7 @@ public class AdminLicenseController {
             }
 
             // Get config directory and target path
-            Path configPath = Paths.get(InstallationPathConfig.getConfigPath());
+            Path configPath = Path.of(InstallationPathConfig.getConfigPath());
             Path configPathAbs = configPath.toAbsolutePath().normalize();
             Path targetPath = configPathAbs.resolve(filename).normalize();
             log.info(
