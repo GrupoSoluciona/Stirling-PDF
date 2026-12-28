@@ -882,8 +882,8 @@ class OcrPdfParams(ApiModel):
     clean: bool = Field(False, description="Clean the input file if set to true")
     clean_final: bool = Field(False, description="Clean the final output if set to true")
     deskew: bool = Field(False, description="Deskew the input file if set to true")
-    invalidate_digital_signatures: bool = Field(
-        False,
+    invalidate_digital_signatures: bool | None = Field(
+        None,
         description="Invalidate digital signatures in the PDF to allow OCR processing. WARNING: This will make any digital signatures in the document invalid.",
     )
     languages: list[str] = Field(["eng"], description="List of languages to use in OCR processing, e.g., 'eng', 'deu'")

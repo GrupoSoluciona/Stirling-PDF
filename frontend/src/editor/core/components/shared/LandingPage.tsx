@@ -3,12 +3,14 @@ import { Container } from "@mantine/core";
 import { useFileHandler } from "@editor/hooks/useFileHandler";
 import MobileUploadModal from "@editor/components/shared/MobileUploadModal";
 import { openFilesFromDisk } from "@editor/services/openFilesFromDisk";
+import { useAppConfig } from "@editor/contexts/AppConfigContext";
 import { Logo } from "@editor/ui/Logo";
 import { LandingActions } from "@editor/components/shared/LandingActions";
 import "@editor/components/shared/LandingPage.css";
 
 const LandingPage = () => {
   const { addFiles } = useFileHandler();
+  const { config } = useAppConfig();
   const fileInputRef = React.useRef<HTMLInputElement | null>(null);
   const [mobileUploadModalOpen, setMobileUploadModalOpen] = useState(false);
 
@@ -52,6 +54,7 @@ const LandingPage = () => {
           orientation="vertical"
           iconHeight="5rem"
           textHeight="2.5rem"
+          appName={config?.appNameNavbar}
           gap="1rem"
           className="landing-logo-enter"
           style={{ marginBottom: "2.5rem" }}

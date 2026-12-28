@@ -1,5 +1,4 @@
 import type { CSSProperties } from "react";
-import { useAppConfig } from "@editor/contexts/AppConfigContext";
 import { Icon } from "@editor/ui/Icon";
 import wordmarkLightUrl from "@editor/assets/brand/branding-logo/wordmark-light.svg";
 import wordmarkDarkUrl from "@editor/assets/brand/branding-logo/wordmark-dark.svg";
@@ -7,7 +6,7 @@ import wordmarkDarkUrl from "@editor/assets/brand/branding-logo/wordmark-dark.sv
 import "@editor/components/shared/BrandMark.css";
 import "@editor/ui/Logo.css";
 
-/** iconOnly = mark; textOnly = wordmark, or ui.appNameNavbar if set; iconAndText = both. */
+/** iconOnly = mark; textOnly = wordmark; iconAndText = both. */
 export type LogoVariant = "iconOnly" | "iconAndText" | "textOnly";
 
 interface LogoProps {
@@ -23,6 +22,8 @@ interface LogoProps {
   className?: string;
   style?: CSSProperties;
   alt?: string;
+  /** Custom app name shown instead of the wordmark. */
+  appName?: string;
 }
 
 /**
@@ -40,8 +41,8 @@ export function Logo({
   className,
   style,
   alt = "Stirling",
+  appName,
 }: LogoProps) {
-  const customAppName = useAppConfig().config?.appNameNavbar;
   const showIcon = variant === "iconOnly" || variant === "iconAndText";
   const showText = variant === "textOnly" || variant === "iconAndText";
 
@@ -71,7 +72,7 @@ export function Logo({
           title={showText ? undefined : alt}
         />
       )}
-      {showText && customAppName && (
+      {showText && appName && (
         <span
           style={{
             fontSize: textHeight,
@@ -79,10 +80,10 @@ export function Logo({
             whiteSpace: "nowrap",
           }}
         >
-          {customAppName}
+          {appName}
         </span>
       )}
-      {showText && !customAppName && (
+      {showText && !appName && (
         <>
           <img
             className="sui-logo__wordmark sui-logo__wordmark--light"
