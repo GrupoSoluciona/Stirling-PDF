@@ -21,6 +21,8 @@ type Story = StoryObj<typeof meta>;
 export const Panel: Story = {};
 
 export const Result: Story = {
+  // Hidden in our build, so the panel has no tool to run.
+  tags: ["!test"],
   parameters: toolPanelServer(
     http.post("*/api/v1/misc/show-javascript", () =>
       HttpResponse.text('function onOpen() { app.alert("hi"); }'),

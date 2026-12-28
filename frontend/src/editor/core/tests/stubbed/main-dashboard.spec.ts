@@ -44,7 +44,6 @@ test.describe("2. Main Dashboard / Home Page", () => {
         "Automation",
         "General",
         "Advanced Formatting",
-        "Developer Tools",
       ];
 
       for (const category of categories) {

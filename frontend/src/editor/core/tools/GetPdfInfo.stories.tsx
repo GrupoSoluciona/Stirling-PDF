@@ -25,6 +25,8 @@ const PDF_INFO = {
 export const Panel: Story = {};
 
 export const Report: Story = {
+  // Hidden in our build, so the panel has no tool to run.
+  tags: ["!test"],
   parameters: toolPanelServer(
     http.post("*/api/v1/security/get-info-on-pdf", () =>
       HttpResponse.json(PDF_INFO),
