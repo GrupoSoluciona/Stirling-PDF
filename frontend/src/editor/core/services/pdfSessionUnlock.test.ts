@@ -16,6 +16,7 @@ import {
   rememberPdfAccess,
   setSignedPdfEditPolicy,
   type PdfAccess,
+  setPdfAccessPolicy,
 } from "@editor/services/pdfAccessService";
 import {
   hasPdfPermissionOverride,
@@ -245,6 +246,21 @@ describe("session PDF access", () => {
       ).toThrow();
     },
   );
+
+  it("sends only the opening password when the server ignores owner passwords", async () => {
+    setPdfAccessPolicy(false);
+    try {
+      const file = new File(["encrypted"], "restricted.pdf");
+      rememberPdfAccess(file, access);
+      post.mockResolvedValue({ data: new Blob(["result"]) });
+      const form = new FormData();
+      form.set("password", "reader");
+      await changePdfSecurity(file, form, "/api/v1/security/remove-password");
+      expect([...form.keys()]).toEqual(["password"]);
+    } finally {
+      setPdfAccessPolicy(undefined);
+    }
+  });
 
   it("keeps removal selections separate from cached credentials in bypass mode", async () => {
     const file = new File(["encrypted"], "restricted.pdf");

@@ -80,6 +80,7 @@ import {
   pdfAccessLifetime,
   rememberPdfAccess,
   signedPdfEditPolicyOn,
+  ownerPasswordsIgnored,
   signedPdfEditsBlocked,
   subscribePdfAccess,
   type PdfAccess,
@@ -1037,8 +1038,9 @@ function FileContextInner({
       const access = await inspectLocalPdfAccess(file, unlockPassword, signal);
       if (filesRef.current.get(fileId) !== file) return;
       if (signedPdfEditsBlocked(access)) throw new SignedPdfEditsBlockedError();
+      const ignoreOwner = ownerPasswordsIgnored();
       if (openingPasswordToRemove === null) {
-        if (!access.ownerAuthenticated) {
+        if (!access.ownerAuthenticated && !ignoreOwner) {
           setOpeningPasswordToRemove(unlockPassword);
           setUnlockPassword("");
           return;
@@ -1056,7 +1058,7 @@ function FileContextInner({
         file,
       );
       // Authentication retains the owner password; ownerPassword would select it for removal.
-      form.set("sourcePassword", access.password);
+      if (!ignoreOwner) form.set("sourcePassword", access.password);
       const response = await apiClient.post<Blob>(
         "/api/v1/security/remove-password",
         form,
