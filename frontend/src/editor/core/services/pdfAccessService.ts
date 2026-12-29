@@ -54,6 +54,11 @@ export function setPdfAccessPolicy(
   publish();
 }
 
+/** The server lets an opening password remove every protection, so no permissions password is asked for. */
+export function ownerPasswordsIgnored(): boolean {
+  return ownerPasswordPolicy === false;
+}
+
 let blockSignedPdfEdits = false;
 export function setSignedPdfEditPolicy(block: boolean): void {
   if (blockSignedPdfEdits === block) return;

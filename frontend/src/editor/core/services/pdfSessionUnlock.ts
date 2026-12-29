@@ -2,6 +2,7 @@ import {
   ensureLocalPdfAccess,
   getPdfAccess,
   inspectLocalPdfAccess,
+  ownerPasswordsIgnored,
   pdfAccessLifetime,
   rememberPdfAccess,
   signedPdfEditPolicyOn,
@@ -536,7 +537,7 @@ export async function changePdfSecurity(
       if (access?.openingPassword !== undefined)
         form.set("password", access.openingPassword);
     }
-  } else {
+  } else if (!ownerPasswordsIgnored() || form.get("ownerPassword")) {
     if (
       form.get("ownerPassword") &&
       !form.get("password") &&

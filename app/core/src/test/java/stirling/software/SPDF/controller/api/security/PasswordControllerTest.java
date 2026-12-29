@@ -256,6 +256,8 @@ class PasswordControllerTest {
     @Nested
     @DisplayName("Permission preservation after password removal")
     class PermissionPreservationTests {
+        private final stirling.software.common.model.ApplicationProperties applicationProperties =
+                new stirling.software.common.model.ApplicationProperties();
 
         private PasswordController controller;
 
@@ -265,7 +267,7 @@ class PasswordControllerTest {
                     new PasswordController(
                             new CustomPDFDocumentFactory(mock(PdfMetadataService.class)),
                             tempFileManager,
-                            new stirling.software.common.model.ApplicationProperties());
+                            applicationProperties);
         }
 
         @ParameterizedTest
@@ -322,6 +324,22 @@ class PasswordControllerTest {
             try (PDDocument document = Loader.loadPDF(removePassword(protectedBytes, password))) {
                 assertFalse(document.isEncrypted());
                 assertEquals(1, document.getNumberOfPages());
+            }
+        }
+
+        @Test
+        void openingPasswordRemovesRestrictionsWhenOwnerPasswordsAreIgnored() throws Exception {
+            AddPasswordRequest addRequest = new AddPasswordRequest();
+            addRequest.setFileInput(pdfFile(simplePdfBytes));
+            addRequest.setOwnerPassword("owner123");
+            addRequest.setPassword("user123");
+            addRequest.setKeyLength(128);
+            addRequest.setPreventPrinting(true);
+            byte[] protectedBytes = drainBody(controller.addPassword(addRequest));
+            applicationProperties.getSecurity().setHonorOwnerPasswords(false);
+
+            try (PDDocument document = Loader.loadPDF(removePassword(protectedBytes, "user123"))) {
+                assertFalse(document.isEncrypted());
             }
         }
 

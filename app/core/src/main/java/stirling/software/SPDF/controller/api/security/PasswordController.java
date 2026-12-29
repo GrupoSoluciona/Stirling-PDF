@@ -118,7 +118,8 @@ public class PasswordController {
                 removeSelectedPasswords(document, request, credential);
             } else {
                 document.setAllSecurityToBeRemoved(true);
-                if (document.isEncrypted()) {
+                if (document.isEncrypted()
+                        && applicationProperties.getSecurity().isHonorOwnerPasswords()) {
                     // Owner-password access reports all permissions, so read the stored flags.
                     AccessPermission permissions =
                             new AccessPermission(document.getEncryption().getPermissions());

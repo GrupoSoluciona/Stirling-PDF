@@ -8,7 +8,10 @@ import { useBaseTool } from "@editor/hooks/tools/shared/useBaseTool";
 import { BaseToolProps, ToolComponent } from "@editor/types/tool";
 import { PasswordInput, Stack, Text } from "@mantine/core";
 import { usePdfAccess } from "@editor/hooks/usePdfAccess";
-import { getPdfAccess } from "@editor/services/pdfAccessService";
+import {
+  getPdfAccess,
+  ownerPasswordsIgnored,
+} from "@editor/services/pdfAccessService";
 import { useFileContext } from "@editor/contexts/FileContext";
 
 const RemovePassword = (props: BaseToolProps) => {
@@ -23,6 +26,7 @@ const RemovePassword = (props: BaseToolProps) => {
     props,
   );
   usePdfAccess(base.selectedFiles[0]);
+  const ignoreOwner = ownerPasswordsIgnored();
   const openingStates = base.selectedFiles.map((file) => {
     const access = getPdfAccess(file);
     return access?.encrypted === false
@@ -66,7 +70,7 @@ const RemovePassword = (props: BaseToolProps) => {
   ]);
 
   const handleExecute = async () => {
-    if (password && !ownerPassword) {
+    if (password && !ownerPassword && !ignoreOwner) {
       for (const file of base.selectedFiles) {
         const access = getPdfAccess(file);
         if (
@@ -101,15 +105,17 @@ const RemovePassword = (props: BaseToolProps) => {
         onCollapsedClick: base.hasResults
           ? base.handleSettingsReset
           : undefined,
-        tooltip: removePasswordTips,
+        tooltip: ignoreOwner ? undefined : removePasswordTips,
         content: (
           <Stack gap="sm">
-            <Text size="xs" style={{ color: "var(--c-text-muted)" }}>
-              {t(
-                "removePassword.keepBlank",
-                "Leave a field blank to keep that password.",
-              )}
-            </Text>
+            {!ignoreOwner && (
+              <Text size="xs" style={{ color: "var(--c-text-muted)" }}>
+                {t(
+                  "removePassword.keepBlank",
+                  "Leave a field blank to keep that password.",
+                )}
+              </Text>
+            )}
             <PasswordInput
               label={t(
                 "encryptedPdfUnlock.openingPassword",
@@ -123,23 +129,25 @@ const RemovePassword = (props: BaseToolProps) => {
               disabled={!openingSet || base.operation.isLoading}
               autoComplete="off"
             />
-            <PasswordInput
-              label={t(
-                "encryptedPdfUnlock.ownerPassword",
-                "Permissions password",
-              )}
-              description={
-                base.hasFiles && !ownerSet
-                  ? t("removePassword.notSet", "Not set")
-                  : undefined
-              }
-              value={ownerSet ? (ownerPassword ?? "") : ""}
-              onChange={(event) =>
-                updateParameter("ownerPassword", event.currentTarget.value)
-              }
-              disabled={!ownerSet || base.operation.isLoading}
-              autoComplete="off"
-            />
+            {!ignoreOwner && (
+              <PasswordInput
+                label={t(
+                  "encryptedPdfUnlock.ownerPassword",
+                  "Permissions password",
+                )}
+                description={
+                  base.hasFiles && !ownerSet
+                    ? t("removePassword.notSet", "Not set")
+                    : undefined
+                }
+                value={ownerSet ? (ownerPassword ?? "") : ""}
+                onChange={(event) =>
+                  updateParameter("ownerPassword", event.currentTarget.value)
+                }
+                disabled={!ownerSet || base.operation.isLoading}
+                autoComplete="off"
+              />
+            )}
           </Stack>
         ),
       },

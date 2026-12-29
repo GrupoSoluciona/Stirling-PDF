@@ -19,6 +19,7 @@ import {
   getPdfAccess,
   rememberPdfAccess,
   bindPdfAccess,
+  setPdfAccessPolicy,
 } from "@editor/services/pdfAccessService";
 
 import { fileStorage } from "@editor/services/fileStorage";
@@ -688,6 +689,48 @@ describe("encrypted bytes opened by another editor", () => {
       persist.mockRestore();
     },
   );
+
+  it("removes every protection with the opening password when the server ignores owner passwords", async () => {
+    setPdfAccessPolicy(false);
+    const persist = vi
+      .spyOn(fileStorage, "persistVersionedOutputs")
+      .mockResolvedValue();
+    const { result } = renderHook(() => useFileActions(), { wrapper });
+    let loading!: ReturnType<typeof result.current.actions.addFiles>;
+    await act(async () => {
+      loading = result.current.actions.addFiles([
+        new File(["encrypted"], "locked.pdf"),
+      ]);
+    });
+    const security = {
+      encrypted: true,
+      signed: false,
+      openingAuthenticated: true,
+      ownerAuthenticated: false,
+      requiresOpeningPassword: true,
+      permissions: 0,
+      pageCount: 1,
+    };
+    const post = vi.mocked(apiClient.post);
+    post.mockReset();
+    localInspection
+      .mockResolvedValueOnce({ data: security })
+      .mockResolvedValueOnce({ data: { ...security, encrypted: false } });
+    post.mockResolvedValueOnce({ data: new Blob(["unprotected"]) });
+    fireEvent.change(screen.getByLabelText("PDF password"), {
+      target: { value: "reader" },
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByText("Remove Password"));
+      await loading;
+    });
+    const form = post.mock.calls[0][1] as FormData;
+    expect(form.get("password")).toBe("reader");
+    expect(form.has("sourcePassword")).toBe(false);
+    expect((await loading)[0].name).toBe("locked_password_removed.pdf");
+    persist.mockRestore();
+    setPdfAccessPolicy(undefined);
+  });
 
   it("does not admit or remove a pending PDF when permissions verification is cancelled", async () => {
     const { result } = renderHook(

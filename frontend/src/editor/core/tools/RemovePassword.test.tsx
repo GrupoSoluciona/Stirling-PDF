@@ -8,6 +8,7 @@ import apiClient from "@editor/services/apiClient";
 import {
   clearPdfAccess,
   rememberPdfAccess,
+  setPdfAccessPolicy,
   type PdfAccess,
 } from "@editor/services/pdfAccessService";
 import {
@@ -89,6 +90,7 @@ const renderTool = () =>
 
 beforeEach(() => {
   clearPdfAccess();
+  setPdfAccessPolicy(undefined);
   post.mockReset();
   state.updateParameter.mockReset();
   state.execute.mockReset();
@@ -99,6 +101,17 @@ beforeEach(() => {
 });
 
 describe("Remove Password protection status", () => {
+  it("asks only for the opening password when the server ignores owner passwords", async () => {
+    setPdfAccessPolicy(false);
+    state.ownerPassword = "";
+    renderTool();
+    expect(screen.queryByLabelText("Permissions password")).toBeNull();
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Execute" }));
+    });
+    expect(state.requestOwner).not.toHaveBeenCalled();
+    expect(state.execute).toHaveBeenCalledOnce();
+  });
   it.each([true, false])(
     "requests the owner locally to retain restrictions; accepted: %s",
     async (accepted) => {
